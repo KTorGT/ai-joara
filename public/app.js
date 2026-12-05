@@ -31,6 +31,9 @@ let readerSize = localStorage.getItem('joara-size') || 'medium';
 let readerSpacing = localStorage.getItem('joara-spacing') || 'normal';
 let readerHudOpen = false;
 let savedCommentNick = localStorage.getItem('joara-nick') || '';
+let touchStart = null;
+let touchMoved = false;
+let lastScrollY = 0;
 
 const icons = {
   home: '<path d="m3 10 8-7a1.5 1.5 0 0 1 2 0l8 7v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M12 14v4"/>',
@@ -770,11 +773,23 @@ function lorePage(item, lore) {
   </section>`;
 }
 
+function reasoningSelectHtml(name, value = '', defaultLabel = '지정 안 함 (모델 기본)') {
+  const opts = [
+    ['', defaultLabel],
+    ['none', 'none (추론 끄기)'],
+    ['minimal', 'minimal (최소)'],
+    ['low', 'low (낮음)'],
+    ['medium', 'medium (보통)'],
+    ['high', 'high (높음)'],
+  ];
+  return `<label>추론 강도 (reasoning)<select name="${name}">${opts.map(([v, label]) => `<option value="${v}" ${v === (value || '') ? 'selected' : ''}>${label}</option>`).join('')}</select></label>`;
+}
+
 function settingsPage(settings) {
   return `<section class="editor-page">
     <div class="editor-intro">
       <h2>AI 연결 설정</h2>
-      <p class="field-hint">OpenAI 호환 API 주소와 기본 모델, 연재 보조 AI 기능(독자 댓글·원고 점검·메모리아)을 설정합니다.</p>
+      <p class="field-hint">OpenAI 호환 API 주소와 기본 모델, 추론 강도, 연재 보조 AI 기능(독자 댓글·원고 점검·메모리아)을 설정합니다.</p>
     </div>
     <form class="editor-form" data-form="settings" autocomplete="off">
       <section class="editor-section">
@@ -783,7 +798,10 @@ function settingsPage(settings) {
           ${input('OpenAI API 주소', 'baseUrl', `required type="url" value="${escape(settings.baseUrl)}"`)}
           ${input('기본 모델', 'model', `required value="${escape(settings.model)}" maxlength="100"`)}
         </div>
-        ${input(settings.environmentKey ? 'API 키 (실행 환경에서 제공됨)' : 'API 키', 'key', `type="password" ${settings.environmentKey ? 'disabled' : ''} placeholder="${settings.hasKey ? '키가 저장되어 있어요' : '이 기기에 저장할 키를 입력하세요'}" maxlength="500"`)}
+        <div class="form-columns">
+          ${reasoningSelectHtml('reasoningEffort', settings.reasoningEffort)}
+          ${input(settings.environmentKey ? 'API 키 (실행 환경에서 제공됨)' : 'API 키', 'key', `type="password" ${settings.environmentKey ? 'disabled' : ''} placeholder="${settings.hasKey ? '키가 저장되어 있어요' : '이 기기에 저장할 키를 입력하세요'}" maxlength="500"`)}
+        </div>
         ${settings.hasKey && !settings.environmentKey ? '<label class="checkbox"><input type="checkbox" name="removeKey">이 기기에 저장된 키 삭제</label>' : ''}
         <label>작품 폴더의 절대 경로<input name="library" required value="${escape(settings.library)}"></label>
         <p class="field-hint">Syncthing으로 동기화할 폴더를 지정할 수 있어요. 폴더를 바꾸면 그 폴더의 작품을 열고, API 키는 기기 설정에 따로 저장해요.</p>
@@ -821,7 +839,10 @@ function settingsPage(settings) {
           ${Object.entries(settings.rolesMeta).map(([key, role]) => {
             const currentSystem = settings.roles[key]?.systemPrompt || role.prompt || '';
             return `<fieldset class="editor-card"><legend>${escape(role.name)}</legend>
-            ${input('모델 (비우면 기본 모델)', `${key}-model`, `value="${escape(settings.roles[key]?.model || '')}" maxlength="100"`)}
+            <div class="form-columns">
+              ${input('모델 (비우면 기본 모델)', `${key}-model`, `value="${escape(settings.roles[key]?.model || '')}" maxlength="100"`)}
+              ${reasoningSelectHtml(`${key}-reasoningEffort`, settings.roles[key]?.reasoningEffort, '기본 추론 강도 따름')}
+            </div>
             <div class="advanced-prompt-box" data-advanced-field ${settings.advancedMode ? '' : 'hidden'}>
               <div class="role-legend"><label for="sys-${key}">기본 시스템 프롬프트</label><button type="button" class="mini-link-btn" data-action="reset-system-prompt" data-key="${key}">기본값 복원</button></div>
               <textarea id="sys-${key}" name="${key}-systemPrompt" maxlength="8000" rows="4">${escape(currentSystem)}</textarea>
@@ -1136,6 +1157,23 @@ document.addEventListener('change', async (event) => {
   if (selected) custom.focus();
 });
 
+document.addEventListener('touchstart', (event) => {
+  const t = event.touches?.[0];
+  if (!t) return;
+  touchStart = { x: t.clientX, y: t.clientY, time: Date.now() };
+  lastScrollY = window.scrollY;
+  touchMoved = false;
+}, { passive: true });
+
+document.addEventListener('touchmove', (event) => {
+  if (!touchStart) return;
+  const t = event.touches?.[0];
+  if (!t) return;
+  if (Math.abs(t.clientX - touchStart.x) > 8 || Math.abs(t.clientY - touchStart.y) > 8) {
+    touchMoved = true;
+  }
+}, { passive: true });
+
 document.addEventListener('click', async (event) => {
   const element = event.target.closest('[data-action]');
   if (!element || element.disabled) return;
@@ -1249,6 +1287,7 @@ document.addEventListener('click', async (event) => {
       case 'gift': giftDialog(id); break;
       case 'question': questionDialog(id); break;
       case 'toggle-hud': {
+        if (touchMoved || Math.abs(window.scrollY - lastScrollY) > 6) { touchMoved = false; break; }
         if (event.target.closest('a, button, input, textarea, select') || window.getSelection()?.toString()) break;
         readerHudOpen = !readerHudOpen;
         const mainEl = app.querySelector('.reader');
@@ -1378,12 +1417,15 @@ document.addEventListener('submit', async (event) => {
           const editedSys = (fields[`${name}-systemPrompt`] || '').trim();
           return [name, {
             model: fields[`${name}-model`],
+            reasoningEffort: fields[`${name}-reasoningEffort`] || '',
             systemPrompt: editedSys && editedSys !== defaultSys ? editedSys : '',
             prompt: fields[`${name}-prompt`],
           }];
         }));
         await api('/api/settings', {
-          baseUrl: fields.baseUrl, model: fields.model, library: fields.library,
+          baseUrl: fields.baseUrl, model: fields.model,
+          reasoningEffort: fields.reasoningEffort || '',
+          library: fields.library,
           readerComments: Boolean(fields.readerComments),
           allowNegativeComments: Boolean(fields.allowNegativeComments),
           autoPublish: Boolean(fields.autoPublish),

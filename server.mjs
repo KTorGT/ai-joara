@@ -25,11 +25,13 @@ const characterRoles = ['주인공', '주요 인물', '조연'];
 const blPositions = ['', '공', '수', '리버시블', '논리버시블'];
 const now = () => new Date().toISOString();
 
+const reasoningLevels = ['', 'none', 'minimal', 'low', 'medium', 'high'];
 const defaults = {
-  library: defaultLibrary, baseUrl: OPENAI_BASE, model: 'gpt-4.1-mini', readerComments: true, allowNegativeComments: true, reviewEpisodes: false,
+  library: defaultLibrary, baseUrl: OPENAI_BASE, model: 'gpt-4.1-mini', reasoningEffort: '',
+  readerComments: true, allowNegativeComments: true, reviewEpisodes: false,
   autoPublish: true, advancedMode: false,
   memoriaEnabled: false, memoriaTrigger: 'tokens', memoriaEveryEpisodes: 5, memoriaTokenThreshold: 20000,
-  roles: Object.fromEntries(Object.keys(roles).map((role) => [role, { model: '', systemPrompt: '', prompt: '' }])),
+  roles: Object.fromEntries(Object.keys(roles).map((role) => [role, { model: '', reasoningEffort: '', systemPrompt: '', prompt: '' }])),
 };
 
 const scheduleModes = ['manual', 'free', 'hours', 'daily'];
@@ -466,6 +468,7 @@ const server = http.createServer(async (request, response) => {
       return await serialize(settingsFile, async () => {
         const next = {
           library: libraryPath(input.library), model: str(input.model, 100, true),
+          reasoningEffort: reasoningLevels.includes(input.reasoningEffort) ? input.reasoningEffort : '',
           baseUrl: normalizeBase(str(input.baseUrl, 1000, true)), readerComments: Boolean(input.readerComments),
           allowNegativeComments: Boolean(input.allowNegativeComments),
           autoPublish: Boolean(input.autoPublish),
@@ -476,6 +479,7 @@ const server = http.createServer(async (request, response) => {
           memoriaTokenThreshold: Math.max(2000, Math.min(200000, Math.round(Number(input.memoriaTokenThreshold) || 20000))),
           roles: Object.fromEntries(Object.keys(roles).map((key) => [key, {
             model: str(input.roles?.[key]?.model, 100),
+            reasoningEffort: reasoningLevels.includes(input.roles?.[key]?.reasoningEffort) ? input.roles[key].reasoningEffort : '',
             systemPrompt: str(input.roles?.[key]?.systemPrompt, 8000),
             prompt: str(input.roles?.[key]?.prompt, 6000),
           }])),

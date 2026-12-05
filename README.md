@@ -9,19 +9,13 @@ Node.js 22 이상이 설치된 PC에서 `start.bat`를 더블클릭합니다. �
 ## 안드로이드 Termux
 
 ```sh
-pkg update -y && pkg install -y nodejs-lts git
-git clone https://github.com/KTorGT/ai-joara.git ~/ai-joara
-cd ~/ai-joara
+pkg install nodejs-lts git
+git clone <저장소 주소> ~/joara-local
+cd ~/joara-local
 bash start.sh
 ```
 
 이후에는 `cd ~/joara-local`에서 `bash start.sh`로 열 수 있습니다. 브라우저가 자동으로 열리지 않으면 주소창에 `http://127.0.0.1:8765`를 입력합니다. Android가 Termux를 종료하면 다시 실행해야 합니다.
-
-실행 및 업데이트
-
-```
-cd ~/ai-joara && git pull && bash start.sh
-```
 
 ## 작품 등록과 AI 설정
 
