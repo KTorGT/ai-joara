@@ -9,9 +9,9 @@ Node.js 22 이상이 설치된 PC에서 `start.bat`를 더블클릭합니다. �
 ## 안드로이드 Termux
 
 ```sh
-pkg install nodejs-lts git
-git clone <저장소 주소> ~/joara-local
-cd ~/joara-local
+pkg update -y && pkg install -y nodejs-lts git
+git clone https://github.com/KTorGT/ai-joara.git ~/ai-joara
+cd ~/ai-joara
 bash start.sh
 ```
 
