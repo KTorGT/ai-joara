@@ -17,6 +17,9 @@ let hasKey = false;
 let requesting = false;
 let revision = 0;
 let listingGenre = '전체';
+let libraryTab = '선호작품';
+let librarySort = '최근업뎃순';
+let libraryQuery = '';
 let term = '';
 let sort = '최신순';
 let bookmarkOnly = false;
@@ -866,6 +869,60 @@ function settingsPage(settings) {
   </section>`;
 }
 
+function libraryPage() {
+  let items = works.filter((item) => {
+    if (libraryTab === '선호작품') return item.favorite;
+    if (libraryTab === '이어보기') return Boolean(item.progress);
+    return Object.keys(item.bookmarks || {}).length > 0;
+  });
+  if (listingGenre !== '전체') items = items.filter((item) => item.genre === listingGenre);
+  if (libraryQuery.trim()) {
+    const q = libraryQuery.trim().toLocaleLowerCase();
+    items = items.filter((item) => [item.title, item.author, item.genre, ...item.tags].some((v) => v.toLocaleLowerCase().includes(q)));
+  }
+  if (librarySort === '제목순') items = [...items].sort((a, b) => a.title.localeCompare(b.title, 'ko'));
+  else if (librarySort === '총편수순') items = [...items].sort((a, b) => b.count - a.count);
+  else items = [...items].sort((a, b) => dateNumber(b.updated) - dateNumber(a.updated));
+
+  return `<section class="library-page">
+    <nav class="filters library-tabs" aria-label="보관함 분류">
+      ${['선호작품', '이어보기', '북마크'].map((tab) => `<button type="button" class="${libraryTab === tab ? 'selected' : ''}" data-action="library-tab" data-value="${tab}" aria-pressed="${libraryTab === tab}">${tab}</button>`).join('')}
+    </nav>
+    <div class="library-controls">
+      <label class="library-search">${icon('search')}<input type="search" name="libraryQuery" placeholder="검색" value="${escape(libraryQuery)}" aria-label="보관함 내 검색"></label>
+      <select name="libraryGenre" aria-label="장르 선택">${['전체', ...session.genres].map((g) => `<option value="${escape(g)}" ${listingGenre === g ? 'selected' : ''}>${escape(g)}</option>`).join('')}</select>
+      <select name="librarySort" aria-label="정렬 기준">${['최근업뎃순', '제목순', '총편수순'].map((s) => `<option value="${s}" ${librarySort === s ? 'selected' : ''}>${s}</option>`).join('')}</select>
+    </div>
+    <div class="library-count">전체 <strong>${items.length}</strong></div>
+    ${items.length ? `<div class="library-list">${items.map((item) => {
+      const currentEp = Math.min(item.count || 1, Math.max(1, item.progress || 1));
+      const hasNext = item.count > currentEp;
+      const epOptions = item.count
+        ? Array.from({ length: item.count }, (_, i) => i + 1).map((n) => `<option value="${n}" ${n === currentEp ? 'selected' : ''}>${n}</option>`).join('')
+        : '<option value="0">-</option>';
+      return `<article class="lib-row" data-work-id="${item.id}">
+        <div class="lib-cover">
+          <a href="${hrefWork(item)}">${cover(item)}</a>
+          <span class="cover-label ${item.finished ? 'finish' : ''}">${item.finished ? '완결' : item.count ? 'UP' : '신작'}</span>
+          ${item.adult ? '<span class="adult-badge">19</span>' : ''}
+          <button type="button" class="star-button lib-star ${item.favorite ? 'selected' : ''}" aria-label="선호작 ${item.favorite ? '해제' : '등록'}" aria-pressed="${item.favorite}" data-action="favorite" data-id="${item.id}">${icon('star')}</button>
+        </div>
+        <div class="lib-body">
+          <span class="lib-genre">${escape(item.genre)} · ${item.adult ? '노블레스' : '무료 연재'}</span>
+          <a class="lib-title" href="${hrefWork(item)}">${escape(item.title)}</a>
+          <span class="lib-author">${escape(item.author)}</span>
+          <span class="lib-meta">총편수 : ${item.count}　최근 등록일 : ${dateTime(item.updated)}</span>
+          <div class="lib-actions">
+            <select class="lib-ep-select" aria-label="회차 선택" ${item.count ? '' : 'disabled'}>${epOptions}</select>
+            ${item.count ? `<button type="button" class="lib-btn" data-action="lib-view" data-id="${item.id}">보기</button>` : '<span class="lib-btn disabled">대기중</span>'}
+            ${hasNext ? `<a class="lib-btn lib-next" href="${hrefRead(item, currentEp + 1)}">다음편</a>` : ''}
+          </div>
+        </div>
+      </article>`;
+    }).join('')}</div>` : empty(libraryTab === '선호작품' ? '선호작으로 등록한 작품이 없어요.' : libraryTab === '이어보기' ? '이어볼 작품이 없어요.' : '북마크한 회차가 있는 작품이 없어요.')}
+  </section>`;
+}
+
 function render() {
   const [route] = page;
   if (route === 'read' && work && episode) app.innerHTML = reader(work, episode);
@@ -897,6 +954,7 @@ function render() {
   } else if (route === 'work' && work) app.innerHTML = shell(work.title, detail(work));
   else if (route === 'home') app.innerHTML = shell('소설', home());
   else if (route === 'events') app.innerHTML = shell('이벤트', eventsPage());
+  else if (route === 'library') app.innerHTML = shell('보관함', libraryPage());
   else if (pageTitles[route]) app.innerHTML = shell(pageTitles[route], listPage(route));
   else app.innerHTML = shell('소설', empty('페이지가 없어요.'));
   app.removeAttribute('aria-busy');
@@ -1074,6 +1132,14 @@ function readerDialog() {
 }
 
 document.addEventListener('input', (event) => {
+  if (event.target.name === 'libraryQuery') {
+    libraryQuery = event.target.value;
+    const pos = event.target.selectionStart;
+    render();
+    const el = app.querySelector('input[name="libraryQuery"]');
+    if (el) { el.focus(); el.setSelectionRange(pos, pos); }
+    return;
+  }
   if (event.target.name === 'authorChattiness' || event.target.name === 'chattiness') {
     const label = event.target.closest('label')?.querySelector('[data-chattiness-label]');
     if (label) label.textContent = chattinessLabel(event.target.value);
@@ -1081,6 +1147,8 @@ document.addEventListener('input', (event) => {
 });
 
 document.addEventListener('change', async (event) => {
+  if (event.target.name === 'libraryGenre') { listingGenre = event.target.value; render(); return; }
+  if (event.target.name === 'librarySort') { librarySort = event.target.value; render(); return; }
   if (event.target.matches('[data-worldinfo-file]')) {
     const file = event.target.files?.[0];
     event.target.value = '';
@@ -1259,6 +1327,12 @@ document.addEventListener('click', async (event) => {
       case 'back': if (history.length > 1) history.back(); else location.hash = 'home'; break;
       case 'menu': openDialog('메뉴', `<nav class="dialog-links">${nav()}<button data-action="create">작품등록</button><button data-action="authors">작가 관리</button><button data-action="settings">AI 연결 설정</button><button data-action="refresh">작품 폴더 새로고침</button></nav>`); break;
       case 'genre': listingGenre = value; featureIndex = 0; render(); break;
+      case 'library-tab': libraryTab = value; render(); break;
+      case 'lib-view': {
+        const epNum = element.closest('.lib-row')?.querySelector('.lib-ep-select')?.value || '1';
+        location.hash = `read/${id}/${epNum}`;
+        break;
+      }
       case 'prev-feature': stepCarousel(-1); break;
       case 'advance-feature': stepCarousel(1); break;
       case 'period': period = value; render(); break;
