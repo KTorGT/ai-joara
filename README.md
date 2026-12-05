@@ -17,6 +17,12 @@ bash start.sh
 
 이후에는 `cd ~/joara-local`에서 `bash start.sh`로 열 수 있습니다. 브라우저가 자동으로 열리지 않으면 주소창에 `http://127.0.0.1:8765`를 입력합니다. Android가 Termux를 종료하면 다시 실행해야 합니다.
 
+실행 및 업데이트
+
+```
+cd ~/ai-joara && git pull && bash start.sh
+```
+
 ## 작품 등록과 AI 설정
 
 1. **AI 연결 설정**에서 API 키를 저장합니다. 기본으로 OpenAI를 사용하며 JSON 모드를 지원하는 OpenAI 호환 API 주소, 모델, 역할별 지시문을 설정할 수 있습니다. 사용자 지정 API를 입력하면 그 주소로 키와 생성 요청을 보냅니다.
