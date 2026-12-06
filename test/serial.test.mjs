@@ -8,8 +8,8 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { pickReaders, readerQuota, simulateAudience, TODAY_BEST_MIN_EPISODES } from '../lib/audience.mjs';
-import { generateEpisode, selectWorldInfo } from '../lib/generation.mjs';
-import { emptyMemoria, shouldRunMemoria } from '../lib/memoria.mjs';
+import { generateEpisode, selectPreviousEpisodesForWriter, selectWorldInfo } from '../lib/generation.mjs';
+import { emptyMemoria, mergeMemoria, shouldRunMemoria } from '../lib/memoria.mjs';
 
 const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9Z1mgAAAAASUVORK5CYII=';
 
@@ -18,24 +18,51 @@ test('a series finishes exactly at its custom target and readers receive publish
   const library = path.join(tmp, 'library');
   const device = path.join(tmp, 'device');
   const calls = [];
+  let upstreamAborted = false;
+  let notifySlowStarted;
+  const slowStarted = new Promise((resolve) => { notifySlowStarted = resolve; });
   const provider = http.createServer(async (req, res) => {
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
     const body = JSON.parse(Buffer.concat(chunks).toString());
     const input = JSON.parse(body.messages[1].content);
+    if (body.model === 'character' && input.instruction === 'SLOW_ABORT_TEST') {
+      res.once('close', () => { if (!res.writableEnded) upstreamAborted = true; });
+      notifySlowStarted();
+      await sleep(3000);
+      if (!res.destroyed) res.end();
+      return;
+    }
     calls.push({ model: body.model, input, auth: req.headers.authorization, system: body.messages[0].content });
     const responses = {
       story: () => ({ title: '달빛 서점', author: '초승달', blurb: '보이지 않는 손님을 기다리는 서점', plot: '비공개 결말 식별자' }),
       chapters: () => ({ chapters: input.ranges.map(() => ({ title: '첫 장', arc: '서점을 연다.' })) }),
       outline: () => ({ episodes: [{ number: 1, phase: '기', synopsis: '가게 문을 연다.' }, { number: 2, phase: '결', synopsis: '손님이 웃고 집에 돌아간다.' }] }),
-      writer: () => ({
-        title: `서점 ${input.number}`, body: `그날의 이야기 ${input.number}`, summary: '서점의 하루', continuity: '설정 기록',
-        note: input.coverGift ? `${input.coverGift.from}님, 새 표지 감사해요!` : '',
-        answers: input.questions.map(({ id }) => ({ id, answer: '달빛 아래를 잘 살펴보세요.' })),
-      }),
+      writer: () => {
+        if (input.episode && !input.outline) {
+          return { summary: `재정리된 요약: ${input.episode.title}`, continuity: '재정리된 연재 설정' };
+        }
+        if (input.selectedText) {
+          return { revised: `${input.selectedText} (수정됨)`, explanation: '선택 구간을 자연스럽게 다듬었어요.' };
+        }
+        if (input.instruction) {
+          return { title: `${input.title} (개정)`, body: `${input.body}\n\n말투를 교정한 문단`, explanation: '캐릭터 말투를 전체적으로 통일했어요.' };
+        }
+        return {
+          title: `서점 ${input.number}`, body: `그날의 이야기 ${input.number}`, summary: '서점의 하루', continuity: '설정 기록',
+          note: input.coverGift ? `${input.coverGift.from}님, 새 표지 감사해요!` : '',
+          answers: input.questions.map(({ id }) => ({ id, answer: '달빛 아래를 잘 살펴보세요.' })),
+        };
+      },
       reader: () => ({ comments: input.readers.map(({ id, tone }, index) => ({
         id, text: tone.includes('존댓말') || tone.includes('해요체') ? `${index + 1}번째 장면이 인상적이었어요.` : `${index + 1}번째 장면 좀 좋았다.`,
       })) }),
+      character: () => ({
+        name: input.character?.name || '강시우',
+        profile: input.instruction ? `${input.character?.profile || ''} / 수정됨: ${input.instruction}` : '냉철하지만 속정이 깊은 마법사. 대사 예시: "쓸데없는 소리는 거기까지."',
+        relation: '주인공과 혐관',
+        blPosition: input.workContext?.genre === 'BL' ? '공' : '',
+      }),
     };
     const result = responses[body.model]?.();
     let choice = { message: { content: JSON.stringify(result) }, finish_reason: 'stop' };
@@ -104,13 +131,37 @@ test('a series finishes exactly at its custom target and readers receive publish
   assert.deepEqual((await get('/works')).works, []);
   const rejected = await fetch(url('/works'), { method: 'POST' });
   assert.equal(rejected.status, 403);
-  const roleNames = ['story', 'chapters', 'outline', 'writer', 'reader'];
+  const roleNames = ['story', 'chapters', 'outline', 'writer', 'reader', 'character'];
   await post('/settings', {
-    ...await get('/settings'), readerComments: true, apiKey: 'fixture-key',
+    ...await get('/settings'), readerComments: true, previousBodyMaxChars: 35000, apiKey: 'fixture-key',
     baseUrl: `http://127.0.0.1:${provider.address().port}/v1`,
     roles: Object.fromEntries(roleNames.map((name) => [name, { model: name, prompt: '' }])),
   });
-  assert.equal((await get('/settings')).hasKey, true);
+  const savedSettings = await get('/settings');
+  assert.equal(savedSettings.hasKey, true);
+  assert.equal(savedSettings.previousBodyMaxChars, 35000);
+  const generatedChar = await post('/ai/character', {
+    genre: 'BL', premise: '혐관 판타지', character: { role: '주인공', name: '', profile: '차가운 성격' },
+  });
+  assert.equal(generatedChar.name, '강시우');
+  assert.equal(generatedChar.blPosition, '공');
+  const revisedChar = await post('/ai/character', {
+    genre: 'BL', premise: '혐관 판타지', character: generatedChar, instruction: '능글맞게 바꿔줘',
+  });
+  assert.match(revisedChar.profile, /능글맞게 바꿔줘/);
+  // Client abort cancels upstream LLM request immediately
+  const abortCtrl = new AbortController();
+  const slowFetch = fetch(url('/ai/character'), {
+    method: 'POST',
+    signal: abortCtrl.signal,
+    headers: { 'content-type': 'application/json', 'x-joara-token': token },
+    body: JSON.stringify({ genre: '판타지', premise: '테스트', character: { role: '주인공', name: 'A' }, instruction: 'SLOW_ABORT_TEST' }),
+  }).catch(() => null);
+  await slowStarted;
+  abortCtrl.abort();
+  await slowFetch;
+  for (let wait = 0; wait < 40 && !upstreamAborted; wait += 1) await sleep(25);
+  assert.equal(upstreamAborted, true);
   assert.doesNotMatch(JSON.stringify(await get('/settings')), /fixture-key/);
   assert.ok(!(await readdir(library)).includes('openai.key'));
   if (process.platform === 'win32') assert.doesNotMatch(await readFile(path.join(device, 'openai.key'), 'utf8'), /fixture-key/);
@@ -128,7 +179,7 @@ test('a series finishes exactly at its custom target and readers receive publish
   await post('/works', { ...draft, total: 2.5 }, 400);
   const protagonist = '윤하. 별빛 지도의 주인.';
   const supportingCast = '하린. 윤하의 라이벌.\n도윤. 잃어버린 도시를 아는 친구.';
-  const { id } = await post('/works', { ...draft, total: 2, protagonist, supportingCast }, 201);
+  const { id } = await post('/works', { ...draft, total: 2, protagonist, supportingCast, chapterTitleStyle: 'number' }, 201);
   const work = `/works/${id}`;
   await post(`${work}/generate`, {}, 202);
   const first = await done(work);
@@ -148,6 +199,8 @@ test('a series finishes exactly at its custom target and readers receive publish
   assert.doesNotMatch(JSON.stringify(first), /별빛 지도|잃어버린 도시/);
   const privatePlan = await get(`${work}/plan`);
   assert.match(privatePlan.plan.story.plot, /비공개 결말 식별자/);
+  assert.equal(privatePlan.chapterTitleStyle, 'number');
+  assert.equal(privatePlan.plan.story.chapterTitleStyle, 'number');
   assert.equal(privatePlan.protagonist, protagonist);
   assert.equal(privatePlan.supportingCast, supportingCast);
   const firstDiscussion = await get(`${work}/episodes/1/comments`);
@@ -190,8 +243,72 @@ test('a series finishes exactly at its custom target and readers receive publish
   assert.match((await get(work)).job.error, /이미 목표 회차/);
   assert.equal((await get(work)).count, 2);
   assert.equal(calls.find(({ model }) => model === 'story').input.totalEpisodes, 2);
-  assert.equal(calls.filter(({ model }) => model === 'writer').at(-1).input.finale, true);
-  for (const { model, input } of calls.filter(({ model }) => model !== 'reader')) {
+  const lastWriterCall = calls.filter(({ model }) => model === 'writer').at(-1);
+  assert.equal(lastWriterCall.input.finale, true);
+  assert.equal(lastWriterCall.input.previousEpisodes[0].number, 1);
+  assert.equal(lastWriterCall.input.previousEpisodes[0].body, '그날의 이야기\n\n1');
+  assert.deepEqual(lastWriterCall.input.userComments, [{ episode: 1, from: '희망', text: '다음 화 기대돼요.' }]);
+  assert.equal((await readdir(path.join(library, 'works', id, 'episodes'))).length, 2);
+  const storedEp2 = JSON.parse(await readFile(path.join(library, 'works', id, 'episodes', '0002.json'), 'utf8'));
+  assert.equal(storedEp2.repliedComments.length, 1);
+  assert.match(lastWriterCall.system, /원문을 우선한다/);
+  assert.match(lastWriterCall.system, /userComments/);
+  const editedPlanRes = await post(`${work}/plan`, {
+    blurb: '수정된 서점 소개',
+    plot: '수정된 전체 줄거리',
+    chapters: [{ title: '수정된 첫 장', arc: '수정된 챕터 줄거리' }],
+    outlines: { 1: [{ phase: '기', synopsis: '1화 수정' }, { phase: '결', synopsis: '2화 수정' }] },
+  });
+  assert.equal(editedPlanRes.saved, true);
+  const afterPlanEdit = await get(`${work}/plan`);
+  assert.equal(afterPlanEdit.plan.story.blurb, '수정된 서점 소개');
+  assert.equal(afterPlanEdit.plan.story.plot, '수정된 전체 줄거리');
+  assert.equal(afterPlanEdit.plan.chapters[0].title, '수정된 첫 장');
+  assert.equal(afterPlanEdit.plan.outlines['1'][1].synopsis, '2화 수정');
+  const selRev = await post(`${work}/episodes/2/ai-edit`, {
+    mode: 'selection',
+    instruction: '말투 자연스럽게',
+    title: episode.title,
+    body: episode.body,
+    selectedText: '그날의 이야기',
+    selectionStart: 0,
+    selectionEnd: 7,
+  });
+  assert.equal(selRev.mode, 'selection');
+  assert.equal(selRev.revised, '그날의 이야기 (수정됨)');
+  assert.equal((await get(`${work}/episodes/2`)).body, episode.body);
+  const fullRev = await post(`${work}/episodes/2/ai-edit`, {
+    mode: 'full',
+    instruction: '얘 말투 알맞게 수정해',
+    title: episode.title,
+    body: episode.body,
+  });
+  assert.equal(fullRev.mode, 'full');
+  assert.match(fullRev.body, /말투를 교정한 문단/);
+  assert.equal((await get(`${work}/episodes/2`)).body, episode.body);
+  const savedEdit = await post(`${work}/episodes/2/edit`, {
+    title: fullRev.title,
+    body: fullRev.body,
+    note: '직접 수정한 후기',
+  });
+  assert.equal(savedEdit.saved, true);
+  const reloadedEp2 = await get(`${work}/episodes/2`);
+  assert.equal(reloadedEp2.title, fullRev.title);
+  assert.equal(reloadedEp2.body, fullRev.body);
+  assert.equal(reloadedEp2.note, '직접 수정한 후기');
+  const resyncRes = await post(`${work}/episodes/2/resync`, {});
+  assert.equal(resyncRes.saved, true);
+  assert.match(resyncRes.summary, /재정리된 요약/);
+  assert.equal(resyncRes.continuity, '재정리된 연재 설정');
+  const resyncedDisk = JSON.parse(await readFile(path.join(library, 'works', id, 'episodes', '0002.json'), 'utf8'));
+  assert.equal(resyncedDisk.continuity, '재정리된 연재 설정');
+  // Partial outline reset keeps already-published episodes (both 1 and 2 are published here)
+  const keepReset = await post(`${work}/plan`, { outlines: { 1: null } });
+  assert.equal(keepReset.plan.outlines['1'].length, 2);
+  assert.deepEqual(await post(`/works/${autoWork.id}/delete`, {}), { deleted: true });
+  assert.equal((await fetch(url(`/works/${autoWork.id}`))).status, 404);
+  assert.ok(!(await get('/works')).works.some((item) => item.id === autoWork.id));
+  for (const { model, input } of calls.filter(({ model, input }) => !['reader', 'character'].includes(model) && (model === 'story' || input.brief))) {
     const brief = model === 'story' ? input : input.brief;
     assert.equal(brief.protagonist, protagonist);
     assert.equal(brief.supportingCast, supportingCast);
@@ -294,6 +411,7 @@ test('review AI applies minor fixes in place and triggers one rewrite on major i
   assert.equal(ep2.body, '설정을 바로잡은 본문');
   assert.equal(writerCalls, 3);
   assert.deepEqual(log.filter(({ role }) => role === 'writer').at(-1).input.reviewFeedback, ['인물 설정 충돌']);
+  assert.equal(log.filter(({ role }) => role === 'editor').at(-1).input.previousEpisode.body, '시리우스가 편지를 보냈다.');
 });
 
 test('Memoria records episode facts and injects relevant memory packet into later episodes', async (t) => {
@@ -342,6 +460,7 @@ test('Memoria records episode facts and injects relevant memory packet into late
   assert.equal(writerInputs[0].memoria, undefined);
   await generateEpisode({ dir: tmp, work, episodes: [ep1], ask, report: () => {}, memoriaEnabled: true, memoriaOptions: { trigger: 'episodes', everyEpisodes: 1 } });
   assert.ok(writerInputs[1].memoria);
+  assert.equal(writerInputs[1].previousEpisodes[0].body, '1화 본문');
   assert.equal(writerInputs[1].memoria.memories[0].summary, '시리우스가 가문 비밀 편지를 숨김');
   assert.deepEqual(writerInputs[1].memoria.memories[0].inTheDark, ['제임스']);
   assert.equal(writerInputs[1].memoria.openThreads[0].summary, '숨긴 편지의 정체');
@@ -360,4 +479,73 @@ test('Memoria records episode facts and injects relevant memory packet into late
   assert.equal(shouldRunMemoria(emptyMemoria(), shortEps, { trigger: 'tokens', tokenThreshold: 10000 }), false);
   const longEps = Array.from({ length: 3 }, (_, i) => ({ number: i + 1, title: `${i + 1}화`, body: '가'.repeat(4000) }));
   assert.equal(shouldRunMemoria(emptyMemoria(), longEps, { trigger: 'tokens', tokenThreshold: 10000 }), true);
+
+  // Writer full-text context selection: unsummarized full bodies before Memoria, plus always keeping immediate previous episode full body
+  const eps4 = [1, 2, 3, 4].map((n) => ({ number: n, title: `${n}화`, body: `본문${n}`.repeat(300), summary: `요약${n}` }));
+  const beforeMem = selectPreviousEpisodesForWriter(eps4.slice(0, 3), { memoriaEnabled: true, memoriaStore: { lastEpisode: 0 } });
+  assert.deepEqual(beforeMem.previousEpisodes.map((e) => e.number), [1, 2, 3]);
+  assert.equal(beforeMem.recent.length, 0);
+  const rightAfterMem = selectPreviousEpisodesForWriter(eps4.slice(0, 3), { memoriaEnabled: true, memoriaStore: { lastEpisode: 3 } });
+  assert.deepEqual(rightAfterMem.previousEpisodes.map((e) => e.number), [3]);
+  assert.deepEqual(rightAfterMem.recent.map((e) => e.number), [1, 2]);
+  const oneAfterMem = selectPreviousEpisodesForWriter(eps4, { memoriaEnabled: true, memoriaStore: { lastEpisode: 3 } });
+  assert.deepEqual(oneAfterMem.previousEpisodes.map((e) => e.number), [4]);
+  assert.deepEqual(oneAfterMem.recent.map((e) => e.number), [1, 2, 3]);
+  const noMemBudget = selectPreviousEpisodesForWriter(eps4, { memoriaEnabled: false, maxChars: 2500 });
+  assert.deepEqual(noMemBudget.previousEpisodes.map((e) => e.number), [3, 4]);
+  assert.deepEqual(noMemBudget.recent.map((e) => e.number), [1, 2]);
+  const memStuck = selectPreviousEpisodesForWriter(eps4, { memoriaEnabled: true, memoriaStore: { lastEpisode: 0 }, maxChars: 1000, memoriaSafetyChars: 2500 });
+  assert.deepEqual(memStuck.previousEpisodes.map((e) => e.number), [3, 4]);
+
+  // Batch Memoria merge preserves per-episode numbers within validRange
+  const batched = mergeMemoria(emptyMemoria(), 3, {
+    beats: [{ episode: 1, text: '1화 사건', major: true }, { episode: 3, text: '3화 사건', major: true }],
+    memories: [{ episode: 2, summary: '2화의 비밀', importance: 0.8 }],
+    threads: [{ episode: 1, kind: 'mystery', summary: '1화 떡밥' }],
+    misbeliefs: [{ episode: 2, who: 'A', believes: '오해' }],
+  }, [1, 3]);
+  assert.deepEqual(batched.episodes.map((e) => e.number), [1, 3]);
+  assert.equal(batched.memories[0].episode, 2);
+  assert.equal(batched.threads[0].episode, 1);
+  assert.equal(batched.misbeliefs[0].episode, 2);
+
+  // Partial outline regeneration succeeds even when last published episode had phase '결'
+  const tmpPartial = await mkdtemp(path.join(tmpdir(), 'joara-partial-outline-'));
+  t.after(() => rm(tmpPartial, { recursive: true, force: true }));
+  await readFile(new URL('../public/app.js', import.meta.url), 'utf8').then((src) => {
+    assert.doesNotMatch(src, /\bstyle="/);
+  });
+  const partialWork = { id: 'w-part', requestedTitle: '부분설계', requestedAuthor: '작가', premise: '줄거리', genre: '판타지', ending: '해피엔딩', tags: [], total: 3 };
+  const ep1Done = await generateEpisode({
+    dir: tmpPartial,
+    work: partialWork,
+    episodes: [],
+    report: () => {},
+    ask: async (role, _task, input) => {
+      if (role === 'story') return { title: '부분설계', author: '작가', blurb: '소개', plot: '줄거리' };
+      if (role === 'chapters') return { chapters: input.ranges.map(() => ({ title: '1장', arc: '아크' })) };
+      if (role === 'outline') return { episodes: [{ number: 1, phase: '기', synopsis: '1화' }, { number: 2, phase: '승', synopsis: '2화' }, { number: 3, phase: '결', synopsis: '3화' }] };
+      if (role === 'writer') return { title: '1화', body: '본문1', summary: '요약1', continuity: '설정1', note: '', answers: [] };
+      throw new Error(role);
+    },
+  });
+  // Simulate user editing ep1 phase to '결' and clearing remaining unpublished outlines (ep2, ep3)
+  const planFile = path.join(tmpPartial, 'plan.json');
+  const savedPlan = JSON.parse(await readFile(planFile, 'utf8'));
+  savedPlan.outlines['1'] = [{ number: 1, phase: '결', synopsis: '1화 수정됨' }];
+  await import('../lib/storage.mjs').then(({ writeJson }) => writeJson(planFile, savedPlan));
+  const ep2Done = await generateEpisode({
+    dir: tmpPartial,
+    work: partialWork,
+    episodes: [ep1Done],
+    report: () => {},
+    ask: async (role) => {
+      if (role === 'outline') return { episodes: [{ number: 2, phase: '전', synopsis: '새 2화' }, { number: 3, phase: '결', synopsis: '새 3화' }] };
+      if (role === 'writer') return { title: '2화', body: '본문2', summary: '요약2', continuity: '설정2', note: '', answers: [] };
+      throw new Error(role);
+    },
+  });
+  assert.equal(ep2Done.number, 2);
+  const regeneratedPlan = JSON.parse(await readFile(planFile, 'utf8'));
+  assert.deepEqual(regeneratedPlan.outlines['1'].map((e) => e.synopsis), ['1화 수정됨', '새 2화', '새 3화']);
 });

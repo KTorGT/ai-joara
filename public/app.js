@@ -37,6 +37,20 @@ let savedCommentNick = localStorage.getItem('joara-nick') || '';
 let touchStart = null;
 let touchMoved = false;
 let lastScrollY = 0;
+const readerScrollMap = new Map();
+let cachedPlanData = null;
+let readerEditMode = false;
+let editorDraft = null;
+let editorUndoStack = [];
+let editorSelection = null;
+let pendingAiRevision = null;
+let activeCharacterCard = null;
+let suppressHashGuard = false;
+let activeAiController = null;
+let editorEntryScrollY = 0;
+let savedSelectionInstruction = '';
+let savedFullEditInstruction = '';
+let savedCharReviseInstruction = '';
 
 const icons = {
   home: '<path d="m3 10 8-7a1.5 1.5 0 0 1 2 0l8 7v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M12 14v4"/>',
@@ -61,6 +75,8 @@ const icons = {
   noblesse: '<path d="M4 18h16l-1.5-9-4.5 4L12 6l-2 7-4.5-4L4 18Z"/>',
   bookmark: '<path d="M6 4h12v17l-6-4-6 4z"/>',
   refresh: '<path d="M20 11a8 8 0 1 0-2.3 6M20 4v7h-7"/>',
+  edit: '<path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/>',
+  sparkle: '<path d="m12 3 1.8 4.8L18.5 9.5l-4.7 1.7L12 16l-1.8-4.8-4.7-1.7 4.7-1.7Z"/><path d="m19 15 .9 2.1 2.1.9-2.1.9-.9 2.1-.9-2.1-2.1-.9 2.1-.9Z"/>',
 };
 const icon = (name) => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${icons[name]}</svg>`;
 const escape = (value = '') => String(value).replace(/[&<>"']/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char]);
@@ -129,14 +145,40 @@ const hrefWork = (item) => `#work/${item.id}`;
 const hrefRead = (item, number) => `#read/${item.id}/${number}`;
 const root = (id = page[1]) => `/api/works/${id}`;
 
-async function api(url, data) {
-  const options = data === undefined ? {} : {
+async function api(url, data, { signal } = {}) {
+  const options = data === undefined ? { ...(signal ? { signal } : {}) } : {
     method: 'POST', headers: { 'content-type': 'application/json', 'x-joara-token': token }, body: JSON.stringify(data),
+    ...(signal ? { signal } : {}),
   };
   const response = await fetch(url, options);
   const payload = await response.json();
   if (!response.ok) throw new Error(payload.error || '요청을 처리하지 못했어요.');
   return payload;
+}
+
+async function withAiProgress(title, message, runFn) {
+  if (activeAiController) activeAiController.abort();
+  const controller = new AbortController();
+  activeAiController = controller;
+  openDialog(title, `<div class="ai-progress-box">
+    <div class="ai-progress-row"><span class="spinner"></span><div><strong>${escape(message)}</strong><p class="field-hint">AI 응답을 기다리는 중이에요. 원하시면 아래 버튼으로 취소할 수 있어요.</p></div></div>
+    <div class="spoiler-warning-actions"><button type="button" class="outline" data-action="cancel-ai-request">요청 취소</button></div>
+  </div>`);
+  try {
+    const result = await runFn(controller.signal);
+    if (activeAiController === controller) activeAiController = null;
+    if (modal.open) modal.close();
+    return result;
+  } catch (error) {
+    if (activeAiController === controller) activeAiController = null;
+    if (error?.name === 'AbortError') {
+      if (modal.open) modal.close();
+      show('AI 요청을 취소했어요.');
+      return null;
+    }
+    if (modal.open) modal.close();
+    throw error;
+  }
 }
 
 function show(message) {
@@ -386,7 +428,7 @@ function scheduleFieldsHtml(sched = {}) {
 
 function authorsPage() {
   return `<section class="editor-page">
-    <div class="editor-section-head" style="margin-bottom:18px">
+    <div class="editor-section-head authors-head">
       <div><h2>작가 관리</h2><p class="field-hint">마음에 드는 AI 작가를 프리셋으로 저장해 두고 차기작이나 다른 작품을 맡길 수 있어요.</p></div>
       <button type="button" class="primary" data-action="new-author">+ 새 작가 만들기</button>
     </div>
@@ -431,6 +473,7 @@ function authorDialog(existing = null) {
 
 function authorActionPopup(item) {
   const saved = authors.find((a) => a.name === item.author);
+  modal.classList.remove('wide-dialog');
   modal.classList.add('sheet-dialog');
   modal.innerHTML = `<div class="author-sheet">
     <button type="button" class="sheet-item" data-action="author-all-works" data-author="${escape(item.author)}">작가의 모든 작품 보기</button>
@@ -467,7 +510,8 @@ function detail(item) {
     ${item.qnaOpen ? `<button class="outline qna-open-btn" data-action="question" data-id="${item.id}" title="${escape(item.qnaReason)}">${icon('chat')}작가 Q&amp;A</button>` : ''}
     <a class="outline" href="#lore/${item.id}">설정·월드인포</a>
     <button class="outline" data-action="memoria">메모리아 서고</button>
-    <button class="outline" data-action="plan">스포일러 보기</button></div>
+    <button class="outline" data-action="plan">스포일러 보기</button>
+    <button class="outline danger-btn" data-action="delete-work">작품 삭제</button></div>
     ${item.qnaOpen ? `<p class="qna-cue">${escape(item.qnaReason)} — 지금 질문을 남길 수 있어요!</p>` : ''}
     ${item.conflict ? '<p class="job-status job-error" role="status">동기화 충돌 사본이 있어요. 작품 폴더에서 두 버전을 확인할 수 있어요.</p>' : ''}${jobStatus(item)}</section>
   <div class="section-break"></div><section class="episodes"><nav class="detail-tabs">${['연재 목록', '작가의 다른작품', '맞춤추천'].map((value) => `<button class="${section === value ? 'selected' : ''}" data-action="section" data-value="${value}">${value}</button>`).join('')}</nav>
@@ -487,6 +531,7 @@ function reader(item, entry) {
       <a class="hud-btn" href="${hrefWork(item)}" aria-label="회차 목록">${icon('back')}</a>
       <div class="hud-title"><small>${escape(item.title)}</small><strong>${entry.number}화 : ${escape(entry.title)}</strong></div>
       <div class="hud-right">
+        <button type="button" class="hud-btn" data-action="enter-editor" aria-label="에디터 모드" title="에디터 모드">${icon('edit')}</button>
         <button type="button" class="hud-btn" data-action="reader-settings" aria-label="읽기 설정" title="읽기 설정">${icon('settings')}</button>
         <button type="button" class="hud-btn ${bookmarked ? 'active-star' : ''}" data-action="bookmark" aria-label="북마크" aria-pressed="${bookmarked}" title="${bookmarked ? '북마크 해제' : '이 회차 북마크'}">${icon('bookmark')}</button>
       </div>
@@ -513,6 +558,175 @@ function reader(item, entry) {
       </div>
     </footer>
   </main>`;
+}
+
+function isEditorDirty() {
+  if (!editorDraft || !episode) return false;
+  return editorDraft.title !== (episode.title || '') || editorDraft.body !== (episode.body || '') || editorDraft.note !== (episode.note || '');
+}
+
+function diffParagraphs(original, revised) {
+  const a = String(original || '').split(/\n\s*\n/).map((s) => s.trim()).filter(Boolean);
+  const b = String(revised || '').split(/\n\s*\n/).map((s) => s.trim()).filter(Boolean);
+  const m = a.length;
+  const n = b.length;
+  const dp = Array.from({ length: m + 1 }, () => new Uint16Array(n + 1));
+  for (let i = m - 1; i >= 0; i -= 1) {
+    for (let j = n - 1; j >= 0; j -= 1) {
+      dp[i][j] = a[i] === b[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
+    }
+  }
+  const ops = [];
+  let i = 0;
+  let j = 0;
+  while (i < m && j < n) {
+    if (a[i] === b[j]) { ops.push({ type: 'same', text: a[i] }); i += 1; j += 1; }
+    else if (dp[i + 1][j] >= dp[i][j + 1]) { ops.push({ type: 'del', text: a[i] }); i += 1; }
+    else { ops.push({ type: 'add', text: b[j] }); j += 1; }
+  }
+  while (i < m) { ops.push({ type: 'del', text: a[i] }); i += 1; }
+  while (j < n) { ops.push({ type: 'add', text: b[j] }); j += 1; }
+  return ops;
+}
+
+function selectionPreviewHtml(sel) {
+  if (!sel || !sel.text.trim()) {
+    return `<div class="ai-selection-bar" data-ai-selection-bar>
+      <span class="ai-selection-hint">본문에서 문장을 드래그(선택)하면 그 부분만 AI에게 수정 요청할 수 있어요.</span>
+      <button type="button" class="outline small-btn" data-action="open-ai-full">${icon('sparkle')}전체 본문 AI 수정</button>
+    </div>`;
+  }
+  const snippet = sel.text.trim().replace(/\s+/g, ' ');
+  const short = snippet.length > 60 ? `${snippet.slice(0, 60)}…` : snippet;
+  return `<div class="ai-selection-bar has-selection" data-ai-selection-bar>
+    <div class="ai-selection-info">
+      <span class="ai-label">선택됨 ${sel.text.length}자</span>
+      <span class="ai-selection-snippet">“${escape(short)}”</span>
+    </div>
+    <div class="ai-selection-controls">
+      <input type="text" data-selection-instruction placeholder="어떻게 고칠까요? (예: 더 자연스럽게, 말투 수정, 묘사 보강)" maxlength="500" value="${escape(savedSelectionInstruction)}">
+      <button type="button" class="primary small-btn" data-action="run-ai-selection">${icon('sparkle')}선택 문장 AI 수정</button>
+      <button type="button" class="outline small-btn" data-action="open-ai-full">전체 수정</button>
+    </div>
+  </div>`;
+}
+
+function updateEditorChrome() {
+  const dirtyBadge = app.querySelector('[data-editor-dirty]');
+  if (dirtyBadge) dirtyBadge.hidden = !isEditorDirty();
+  const countEl = app.querySelector('[data-editor-char-count]');
+  if (countEl && editorDraft) countEl.textContent = `공백 포함 ${editorDraft.body.length.toLocaleString('ko-KR')}자`;
+  const undoBtn = app.querySelector('[data-action="editor-undo"]');
+  if (undoBtn) undoBtn.disabled = editorUndoStack.length === 0;
+}
+
+function readerEditor(item, entry) {
+  const draft = editorDraft || { title: entry.title || '', body: entry.body || '', note: entry.note || '' };
+  const dirty = isEditorDirty();
+  return `<main class="reader-editor">
+    <header class="editor-topbar">
+      <div class="editor-topbar-start">
+        <button type="button" class="outline small-btn" data-action="exit-editor">${icon('back')}읽기 모드</button>
+      </div>
+      <div class="editor-topbar-center">
+        <strong>${entry.number}화 에디터 모드</strong>
+        <span class="unsaved-pill" data-editor-dirty ${dirty ? '' : 'hidden'}>미저장</span>
+      </div>
+      <div class="editor-topbar-end">
+        <button type="button" class="outline small-btn" data-action="editor-undo" ${editorUndoStack.length ? '' : 'disabled'}>되돌리기</button>
+        <button type="button" class="primary small-btn" data-action="editor-save">저장</button>
+      </div>
+    </header>
+    <div class="reader-editor-shell">
+      ${selectionPreviewHtml(editorSelection)}
+      <div class="reader-editor-fields">
+        <label class="reader-editor-field"><span>회차 제목</span><input name="editTitle" maxlength="120" value="${escape(draft.title)}"></label>
+        <label class="reader-editor-field">
+          <div class="reader-editor-field-head"><span>본문</span><small data-editor-char-count>공백 포함 ${draft.body.length.toLocaleString('ko-KR')}자</small></div>
+          <textarea name="editBody" class="reader-editor-body" maxlength="24000" rows="22">${escape(draft.body)}</textarea>
+        </label>
+        <label class="reader-editor-field"><span>작가의 말 (선택)</span><textarea name="editNote" maxlength="3000" rows="4">${escape(draft.note)}</textarea></label>
+        <div class="editor-resync-bar">
+          <p class="field-hint">본문 전개나 설정을 크게 고쳤다면, 다음 화 연재에 반영되도록 이 회차의 요약·연재 설정도 AI로 다시 정리할 수 있어요.</p>
+          <button type="button" class="outline small-btn" data-action="editor-resync">${icon('sparkle')}요약·연재설정 AI 재정리</button>
+        </div>
+      </div>
+    </div>
+  </main>`;
+}
+
+function aiFullEditDialog() {
+  const presets = [
+    '캐릭터 말투가 설정과 어긋난 부분을 알맞게 수정해줘',
+    '오타·비문·어색한 표현을 자연스럽게 다듬어줘',
+    '장면 묘사와 감정선을 좀 더 생생하게 보강해줘',
+    '대사 호흡과 문단 나누기를 웹소설처럼 읽기 편하게 정리해줘',
+  ];
+  openDialog('전체 본문 AI 수정', `<form class="stack-form" data-form="ai-full-edit">
+    <p class="field-hint">AI가 작품 설정·등장인물·이전 화 맥락을 참고해 수정안을 제안합니다. 바로 덮어쓰지 않고 <b>원문/수정문 비교</b>를 먼저 보여 드려요.</p>
+    <div class="ai-preset-chips">${presets.map((p) => `<button type="button" class="tag preset-chip" data-action="fill-ai-preset" data-value="${escape(p)}">${escape(p)}</button>`).join('')}</div>
+    ${textArea('AI에게 내릴 수정 지시', 'instruction', 'required maxlength="1500" rows="4" placeholder="예: 얘 말투 왜 이럼? 캐릭터 성격에 맞게 반말/존댓말과 어투를 전체적으로 수정해줘"')}
+    <div class="spoiler-warning-actions">
+      <button type="button" class="outline" data-action="close">취소</button>
+      ${submit('수정안 생성하기')}
+    </div>
+  </form>`);
+  const area = modal.querySelector('form[data-form="ai-full-edit"] textarea[name="instruction"]');
+  if (area && savedFullEditInstruction) area.value = savedFullEditInstruction;
+}
+
+function aiDiffDialog(rev) {
+  let diffBodyHtml = '';
+  if (rev.mode === 'selection') {
+    diffBodyHtml = `<div class="diff-grid">
+      <div class="diff-pane diff-old"><h4>원문</h4><pre>${escape(rev.selectedText)}</pre></div>
+      <div class="diff-pane diff-new"><h4>수정문</h4><pre>${escape(rev.revisedText)}</pre></div>
+    </div>`;
+  } else {
+    const ops = diffParagraphs(rev.originalBody, rev.revisedBody);
+    const changedBlocks = [];
+    for (let i = 0; i < ops.length; i += 1) {
+      if (ops[i].type === 'same') continue;
+      const dels = [];
+      const adds = [];
+      while (i < ops.length && ops[i].type !== 'same') {
+        if (ops[i].type === 'del') dels.push(ops[i].text);
+        else adds.push(ops[i].text);
+        i += 1;
+      }
+      i -= 1;
+      changedBlocks.push({ dels, adds });
+    }
+    const titleDiffHtml = rev.revisedTitle !== rev.originalTitle
+      ? `<div class="diff-title-box"><div><span class="diff-badge del">원문 제목</span> ${escape(rev.originalTitle)}</div><div><span class="diff-badge add">수정 제목</span> ${escape(rev.revisedTitle)}</div></div>`
+      : '';
+    const blocksHtml = changedBlocks.length
+      ? changedBlocks.map((block, idx) => `<div class="diff-block">
+          <div class="diff-block-label">변경 구간 #${idx + 1}</div>
+          <div class="diff-grid">
+            <div class="diff-pane diff-old"><h4>원문</h4><pre>${escape(block.dels.join('\n\n') || '(새로 추가됨)')}</pre></div>
+            <div class="diff-pane diff-new"><h4>수정문</h4><pre>${escape(block.adds.join('\n\n') || '(삭제됨)')}</pre></div>
+          </div>
+        </div>`).join('')
+      : '<p class="field-hint">본문에서 변경된 문단이 없어요.</p>';
+    diffBodyHtml = `${titleDiffHtml}
+      <p class="field-hint">변경된 구간 <strong>${changedBlocks.length}곳</strong></p>
+      <div class="diff-blocks">${blocksHtml}</div>
+      <details class="diff-full-toggle"><summary>전체 원문 / 수정문 나란히 보기</summary>
+        <div class="diff-grid diff-full-grid">
+          <div class="diff-pane diff-old"><h4>전체 원문</h4><pre>${escape(rev.originalBody)}</pre></div>
+          <div class="diff-pane diff-new"><h4>전체 수정문</h4><pre>${escape(rev.revisedBody)}</pre></div>
+        </div>
+      </details>`;
+  }
+  openDialog('AI 수정안 비교 (적용 전 확인)', `<div class="diff-dialog">
+    ${rev.explanation ? `<p class="diff-summary"><strong>AI 수정 요약:</strong> ${escape(rev.explanation)}</p>` : ''}
+    ${diffBodyHtml}
+    <div class="spoiler-warning-actions">
+      <button type="button" class="outline" data-action="close">적용 안 함</button>
+      <button type="button" class="primary" data-action="apply-ai-edit">수정안 적용</button>
+    </div>
+  </div>`, { wide: true });
 }
 
 function commentsPage(item, entry) {
@@ -588,6 +802,10 @@ function characterCardHtml(entry = {}, index = 0, isBL = false) {
     </div>
     <label>성격 · 외모 · 배경<textarea data-field="profile" maxlength="6000" rows="4" placeholder="외모, 성격, 말투, 배경 설정을 적어 주세요.">${escape(entry.profile || '')}</textarea></label>
     <label>관계 (선택)<input data-field="relation" maxlength="1500" value="${escape(entry.relation || '')}" placeholder="예: 다른 주인공과 혐관, 서로 못 잡아먹어 안달이지만 속으로는 신경 씀"></label>
+    <div class="char-ai-actions">
+      <button type="button" class="outline small-btn" data-action="ai-char-generate">${icon('sparkle')}AI로 프로필 작성</button>
+      <button type="button" class="outline small-btn" data-action="ai-char-revise">AI 수정 지시</button>
+    </div>
   </div>`;
 }
 
@@ -817,6 +1035,8 @@ function settingsPage(settings) {
         <label class="checkbox"><input type="checkbox" name="autoPublish" ${settings.autoPublish ? 'checked' : ''}>자동 연재 스케줄러 켜기 — 서버가 켜져 있는 동안 작품별 연재 주기에 맞춰 알아서 연재</label>
         <label class="checkbox"><input type="checkbox" name="advancedMode" ${settings.advancedMode ? 'checked' : ''}>고급 모드 (개발자 모드) — 모든 AI 역할의 기본 시스템 프롬프트를 직접 확인하고 수정</label>
         <label class="checkbox"><input type="checkbox" name="reviewEpisodes" ${settings.reviewEpisodes ? 'checked' : ''}>집필 후 점검 AI로 설정 오류·오타 자동 감수 (심각한 오류 시 1회 재작성)</label>
+        <label>이전 화 원문 전달 최대 글자 수 (2,000~200,000자)<input type="number" name="previousBodyMaxChars" min="2000" max="200000" step="1000" value="${escape(String(settings.previousBodyMaxChars || 20000))}"></label>
+        <p class="field-hint">직전 화 원문은 항상 들어가며, 이 글자 수 한도 안에서 최근 회차 원문을 추가로 더 넣습니다. 메모리아를 켜면 요약 전 회차 원문이 전부 들어가고 요약 후에는 메모리아 기억 + 직전 화 원문이 들어갑니다. (메모리아 기록이 계속 실패해 밀린 원문이 너무 길어지면 안전 상한에서 잘라요.)</p>
         <label class="checkbox"><input type="checkbox" name="memoriaEnabled" ${settings.memoriaEnabled ? 'checked' : ''}>메모리아(ST-memoria) 장기기억 서고 사용 — 비밀·오해·관계·장면 기억 자동 기록 및 주입</label>
         <div class="memoria-options" data-memoria-options ${settings.memoriaEnabled ? '' : 'hidden'}>
           <fieldset><legend>메모리아 요약 발동 조건</legend>
@@ -925,7 +1145,7 @@ function libraryPage() {
 
 function render() {
   const [route] = page;
-  if (route === 'read' && work && episode) app.innerHTML = reader(work, episode);
+  if (route === 'read' && work && episode) app.innerHTML = readerEditMode ? readerEditor(work, episode) : reader(work, episode);
   else if (route === 'comments' && work && episode) app.innerHTML = commentsPage(work, episode);
   else if (route === 'create') {
     app.innerHTML = shell('작품등록', createPage());
@@ -967,7 +1187,7 @@ function getRoute() {
   return parts;
 }
 
-async function load({ navigation = false, draw = true } = {}) {
+async function load({ navigation = false, draw = true, restoreScrollY } = {}) {
   const version = ++revision;
   const [route, id, number] = page;
   const requests = [api('/api/works'), api('/api/authors')];
@@ -995,9 +1215,9 @@ async function load({ navigation = false, draw = true } = {}) {
       if (version !== revision) return;
       Object.assign(work, prefs);
     }
-    const editingPage = (route === 'create' || route === 'lore' || route === 'settings') && !navigation;
+    const editingPage = (route === 'create' || route === 'lore' || route === 'settings' || (route === 'read' && readerEditMode)) && !navigation;
     if (draw && !editingPage && !(modal.open && !navigation)) render();
-    if (navigation) window.scrollTo(0, 0);
+    if (navigation) window.scrollTo(0, Number.isFinite(restoreScrollY) ? restoreScrollY : 0);
   } catch (error) {
     if (version !== revision) return;
     if (!navigation) throw error;
@@ -1008,16 +1228,29 @@ async function load({ navigation = false, draw = true } = {}) {
 
 async function navigate() {
   const previous = page;
+  if (previous[0] === 'read' && previous[1] && previous[2]) {
+    readerScrollMap.set(`${previous[1]}/${previous[2]}`, window.scrollY);
+  }
+  readerEditMode = false;
+  editorDraft = null;
+  editorUndoStack = [];
+  editorSelection = null;
+  pendingAiRevision = null;
+  savedSelectionInstruction = '';
+  savedFullEditInstruction = '';
   page = getRoute();
+  const returningFromComments = previous[0] === 'comments' && page[0] === 'read' && previous[1] === page[1] && previous[2] === page[2];
+  const restoreScrollY = returningFromComments ? readerScrollMap.get(`${page[1]}/${page[2]}`) : undefined;
   if (previous[0] !== page[0]) { listingGenre = '전체'; featureIndex = 0; }
   if (previous[1] !== page[1]) { section = '연재 목록'; expanded = false; bookmarkOnly = false; }
   if (modal.open) modal.close();
-  await load({ navigation: true });
+  await load({ navigation: true, restoreScrollY });
   if (page[0] === 'search') app.querySelector('input[name="query"]')?.focus();
 }
 
-function openDialog(title, body) {
+function openDialog(title, body, { wide = false } = {}) {
   modal.classList.remove('sheet-dialog');
+  modal.classList.toggle('wide-dialog', Boolean(wide));
   modal.innerHTML = `<div class="dialog-head"><h2 id="dialog-title">${escape(title)}</h2>${iconButton('close', 'close', '닫기')}</div><div class="dialog-body">${body}<p class="form-error" role="alert" hidden></p></div>`;
   if (!modal.open) modal.showModal();
 }
@@ -1064,6 +1297,7 @@ async function memoriaDialog() {
   const places = memoria.places || [];
   const emptyMsg = !memories.length && !openThreads.length && !openMisbeliefs.length && !bonds.length && !places.length;
   openDialog('메모리아 장기기억 서고', `<div class="plan-view">${memoriaCreditInline()}
+    ${memoria.lastError ? `<p class="job-status job-error">마지막 메모리아 기록 실패 (${escape(dateTime(memoria.lastError.date))}, ${memoria.lastError.episode}화 집필 직후): ${escape(memoria.lastError.message)} — 다음 회차 집필 때 밀린 회차를 다시 기록해요.</p>` : ''}
     ${emptyMsg ? '<p>아직 기록된 장기기억이 없어요. <b>AI 연결 설정</b>에서 <b>메모리아 장기기억 서고 사용</b>을 켜고 새 회차를 집필하면 자동으로 쌓입니다.</p>' : `
       <p class="field-hint">마지막 기록: ${memoria.lastEpisode}화 · 기억 ${memories.length}개 · 미해결 떡밥/감정 ${openThreads.length}개 · 오해 ${openMisbeliefs.length}개 · 관계 ${bonds.length}개</p>
       ${openThreads.length ? `<h3>미해결 떡밥 · 약속 · 감정</h3>${openThreads.map((t) => `<p><b>[${escape(t.kind)}] ${t.episode}화</b> ${escape(t.summary)}${t.who?.length ? ` (${escape(t.who.join(', '))})` : ''}</p>`).join('')}` : ''}
@@ -1085,8 +1319,21 @@ function spoilerWarningDialog() {
   </div>`);
 }
 
+function deleteWorkDialog(item) {
+  openDialog('작품 삭제', `<div class="spoiler-warning">
+    <p><strong>“${escape(item.title)}” 작품을 정말 삭제할까요?</strong></p>
+    <p class="field-hint">연재된 모든 회차, 댓글, 표지, 연재 계획, 메모리아 기억이 기기에서 영구적으로 삭제되며 되돌릴 수 없어요.</p>
+    <div class="spoiler-warning-actions">
+      <button type="button" class="outline" data-action="close">취소</button>
+      <button type="button" class="danger-fill" data-action="delete-work-confirm" data-id="${escape(item.id)}">영구 삭제</button>
+    </div>
+  </div>`);
+}
+
 async function planDialog() {
-  const { plan, premise, ending, total, autoTotal, authorPersona, writingStyle, worldview, characters = [], worldInfo = [], protagonist, supportingCast } = await api(`${root()}/plan`);
+  const data = await api(`${root()}/plan`);
+  cachedPlanData = data;
+  const { plan, premise, ending, total, autoTotal, authorPersona, writingStyle, worldview, characters = [], worldInfo = [], protagonist, supportingCast } = data;
   const legacyCharacters = [
     ['주인공', protagonist],
     ['주요 등장인물', supportingCast],
@@ -1098,7 +1345,52 @@ async function planDialog() {
     ? `<h3>월드인포 (${worldInfo.length})</h3>${worldInfo.map((w) => `<p><b>${escape(w.title)}</b>${w.always ? ' <span class="tag">항상 포함</span>' : w.keywords?.length ? ` <span class="tag">${escape(w.keywords.join(', '))}</span>` : ' <span class="tag">항상 포함</span>'}<br>${escape(w.content)}</p>`).join('')}`
     : '';
   const totalLabel = total ? `목표 ${total}화${autoTotal ? ' (AI 결정)' : ''}` : '목표 분량 AI가 결정';
-  openDialog('비공개 연재 계획', `<div class="plan-view"><h3>작품 요청 · ${escape(ending)} · ${escape(totalLabel)}</h3><p>${escape(premise)}</p>${authorPersona ? `<h3>작가 성격</h3><p>${escape(authorPersona)}</p>` : ''}${writingStyle ? `<h3>문체</h3><p>${escape(writingStyle)}</p>` : ''}${worldview ? `<h3>세계관</h3><p>${escape(worldview)}</p>` : ''}${structuredCharacters}${legacyCharacters}${worldInfoHtml}${plan?.story ? `<h3>전체 줄거리</h3><p>${escape(plan.story.plot)}</p><h3>챕터와 회차별 계획</h3>${plan.chapters.map((chapter) => `<details><summary>${chapter.start}~${chapter.end}화 · ${escape(chapter.title)}</summary><p>${escape(chapter.arc)}</p>${plan.outlines[chapter.start]?.map((entry) => `<p><b>${entry.number}화 · ${escape(entry.phase)}</b><br>${escape(entry.synopsis)}</p>`).join('') || '<p>이 챕터의 회차 계획은 집필할 차례에 생성돼요.</p>'}</details>`).join('')}` : '<p>아직 AI가 연재 계획을 작성하기 전이에요.</p>'}</div>`);
+  const editBar = plan?.story
+    ? `<div class="plan-toolbar"><p class="field-hint">AI가 작성한 줄거리·챕터·회차 설계가 마음에 들지 않으면 직접 수정할 수 있어요.</p><button type="button" class="primary small-btn" data-action="plan-edit" ${work?.job?.running ? 'disabled' : ''}>연재 계획 수정</button></div>`
+    : '';
+  openDialog('비공개 연재 계획', `<div class="plan-view">${editBar}<h3>작품 요청 · ${escape(ending)} · ${escape(totalLabel)}</h3><p>${escape(premise)}</p>${authorPersona ? `<h3>작가 성격</h3><p>${escape(authorPersona)}</p>` : ''}${writingStyle ? `<h3>문체</h3><p>${escape(writingStyle)}</p>` : ''}${worldview ? `<h3>세계관</h3><p>${escape(worldview)}</p>` : ''}${structuredCharacters}${legacyCharacters}${worldInfoHtml}${plan?.story ? `<h3>작품 소개</h3><p>${escape(plan.story.blurb || '')}</p><h3>전체 줄거리</h3><p>${escape(plan.story.plot)}</p><h3>챕터와 회차별 계획</h3>${plan.chapters.map((chapter) => `<details><summary>${chapter.start}~${chapter.end}화 · ${escape(chapter.title)}</summary><p>${escape(chapter.arc)}</p>${plan.outlines[chapter.start]?.map((entry) => `<p><b>${entry.number}화 · ${escape(entry.phase)}</b><br>${escape(entry.synopsis)}</p>`).join('') || '<p>이 챕터의 회차 계획은 집필할 차례에 생성돼요.</p>'}</details>`).join('')}` : '<p>아직 AI가 연재 계획을 작성하기 전이에요.</p>'}</div>`, { wide: true });
+}
+
+function planEditDialog(data) {
+  const plan = data?.plan;
+  if (!plan?.story) { show('아직 AI가 작성한 연재 계획이 없어요.'); return; }
+  const chapters = Array.isArray(plan.chapters) ? plan.chapters : [];
+  const outlines = plan.outlines || {};
+  const latestNum = work?.latest || 0;
+  const phases = ['기', '승', '전', '결'];
+  const chaptersHtml = chapters.map((ch, idx) => {
+    const epList = outlines[ch.start];
+    const outlineHtml = Array.isArray(epList)
+      ? `<div class="plan-edit-outlines">
+          ${latestNum < ch.end ? `<label class="checkbox"><input type="checkbox" name="reset-outline-${ch.start}">남은 회차 설계 비우기 (이미 연재된 회차는 유지하고, 남은 회차만 수정된 챕터 줄거리로 새로 생성)</label>` : ''}
+          ${epList.map((entry, eIdx) => `<div class="plan-edit-ep">
+            <div class="plan-edit-ep-head">
+              <strong>${entry.number}화${entry.number <= latestNum ? ' <span class="tag">연재됨</span>' : ''}</strong>
+              <select name="outline-phase-${ch.start}-${eIdx}" aria-label="${entry.number}화 단계">${phases.map((p) => `<option value="${p}" ${entry.phase === p ? 'selected' : ''}>${p}</option>`).join('')}</select>
+            </div>
+            <textarea name="outline-synopsis-${ch.start}-${eIdx}" required maxlength="3000" rows="2">${escape(entry.synopsis || '')}</textarea>
+          </div>`).join('')}
+        </div>`
+      : '<p class="field-hint">이 챕터의 회차별 설계는 집필할 차례에 수정된 챕터 줄거리를 바탕으로 자동 생성돼요.</p>';
+    return `<details class="plan-edit-chapter" ${idx === 0 || (latestNum >= ch.start && latestNum < ch.end) ? 'open' : ''}>
+      <summary>${ch.start}~${ch.end}화 · ${escape(ch.title)}</summary>
+      <div class="plan-edit-chapter-body">
+        ${input('챕터 제목', `chapter-title-${idx}`, `required maxlength="120" value="${escape(ch.title || '')}"`)}
+        <label>챕터 줄거리<textarea name="chapter-arc-${idx}" required maxlength="4000" rows="3">${escape(ch.arc || '')}</textarea></label>
+        ${outlineHtml}
+      </div>
+    </details>`;
+  }).join('');
+  openDialog('연재 계획 수정', `<form class="stack-form plan-edit-form" data-form="plan-edit">
+    <p class="field-hint">수정된 전체 줄거리·챕터·회차 계획은 앞으로 집필될 다음 회차부터 바로 반영돼요.</p>
+    <label>작품 소개<textarea name="blurb" required maxlength="1500" rows="3">${escape(plan.story.blurb || '')}</textarea></label>
+    <label>전체 줄거리<textarea name="plot" required maxlength="16000" rows="7">${escape(plan.story.plot || '')}</textarea></label>
+    ${chapters.length ? `<div class="plan-edit-chapters"><h3>챕터와 회차별 계획</h3>${chaptersHtml}</div>` : ''}
+    <div class="spoiler-warning-actions">
+      <button type="button" class="outline" data-action="plan-confirm">취소</button>
+      ${submit('연재 계획 저장')}
+    </div>
+  </form>`, { wide: true });
 }
 
 const requestEpisode = async (id) => {
@@ -1132,6 +1424,15 @@ function readerDialog() {
 }
 
 document.addEventListener('input', (event) => {
+  if (event.target.matches?.('[data-selection-instruction]')) {
+    savedSelectionInstruction = event.target.value;
+    return;
+  }
+  if (readerEditMode && editorDraft) {
+    if (event.target.name === 'editTitle') { editorDraft.title = event.target.value; updateEditorChrome(); return; }
+    if (event.target.name === 'editBody') { editorDraft.body = event.target.value; syncEditorSelection(event.target); updateEditorChrome(); return; }
+    if (event.target.name === 'editNote') { editorDraft.note = event.target.value; updateEditorChrome(); return; }
+  }
   if (event.target.name === 'libraryQuery') {
     libraryQuery = event.target.value;
     const pos = event.target.selectionStart;
@@ -1242,6 +1543,140 @@ document.addEventListener('touchmove', (event) => {
   }
 }, { passive: true });
 
+function syncEditorSelection(textarea) {
+  if (!readerEditMode || !textarea || textarea.name !== 'editBody') return;
+  const start = textarea.selectionStart;
+  const end = textarea.selectionEnd;
+  const text = start !== end ? textarea.value.slice(start, end) : '';
+  const next = text.trim() ? { start, end, text } : null;
+  const same = (!editorSelection && !next) || (editorSelection && next && editorSelection.start === next.start && editorSelection.end === next.end && editorSelection.text === next.text);
+  if (same) return;
+  const liveInst = app.querySelector('[data-selection-instruction]');
+  if (liveInst) savedSelectionInstruction = liveInst.value;
+  editorSelection = next;
+  const bar = app.querySelector('[data-ai-selection-bar]');
+  if (bar) bar.outerHTML = selectionPreviewHtml(editorSelection);
+}
+
+for (const evName of ['select', 'mouseup', 'keyup', 'touchend']) {
+  document.addEventListener(evName, (event) => {
+    if (event.target?.name === 'editBody') syncEditorSelection(event.target);
+  });
+}
+
+document.addEventListener('keydown', (event) => {
+  if (event.key === 'Enter' && event.target?.matches('[data-selection-instruction]')) {
+    event.preventDefault();
+    app.querySelector('[data-action="run-ai-selection"]')?.click();
+  }
+});
+
+function readCharacterCard(cardEl, isBL) {
+  return {
+    role: cardEl.querySelector('[data-field="role"]')?.value || '주인공',
+    name: cardEl.querySelector('[data-field="name"]')?.value.trim() || '',
+    blPosition: isBL ? (cardEl.querySelector('[data-field="blPosition"]')?.value || '') : '',
+    profile: cardEl.querySelector('[data-field="profile"]')?.value.trim() || '',
+    relation: cardEl.querySelector('[data-field="relation"]')?.value.trim() || '',
+  };
+}
+
+function collectCharacterAiPayload(cardEl, instruction = '') {
+  const form = cardEl.closest('form');
+  const isCreate = form?.dataset.form === 'create';
+  const genre = (isCreate ? form.elements.genre?.value : (form?.dataset.genre || work?.genre)) || '';
+  const isBL = genre === 'BL';
+  const character = readCharacterCard(cardEl, isBL);
+  const otherCharacters = [...(form?.querySelectorAll('[data-character-card]') || [])]
+    .filter((el) => el !== cardEl)
+    .map((el) => readCharacterCard(el, isBL))
+    .filter((c) => c.name || c.profile);
+  return {
+    title: isCreate ? (form.elements.title?.value || '') : (work?.title || ''),
+    genre,
+    adult: isCreate ? form.elements.adult?.value === '1' : Boolean(work?.adult),
+    premise: isCreate ? (form.elements.premise?.value || '') : (workLore?.premise || ''),
+    worldview: form?.elements.worldview?.value || '',
+    writingStyle: form?.elements.writingStyle?.value || '',
+    character,
+    otherCharacters,
+    instruction,
+  };
+}
+
+function applyCharacterProfileToCard(cardEl, result) {
+  const nameEl = cardEl.querySelector('[data-field="name"]');
+  const profileEl = cardEl.querySelector('[data-field="profile"]');
+  const relationEl = cardEl.querySelector('[data-field="relation"]');
+  const blEl = cardEl.querySelector('[data-field="blPosition"]');
+  if (nameEl && result.name) nameEl.value = result.name;
+  if (profileEl && result.profile) profileEl.value = result.profile;
+  if (relationEl && typeof result.relation === 'string') relationEl.value = result.relation;
+  if (blEl && result.blPosition) blEl.value = result.blPosition;
+}
+
+function characterReviseDialog(cardEl) {
+  activeCharacterCard = cardEl;
+  const charName = cardEl.querySelector('[data-field="name"]')?.value.trim() || '이 캐릭터';
+  const presets = [
+    '말투와 대사 예시를 더 개성 있게 다듬어줘',
+    '성격을 좀 더 입체적이고 매력적으로 보강해줘',
+    '과거사·동기·약점을 구체적으로 추가해줘',
+    '핵심만 남기고 간결하게 정리해줘',
+  ];
+  openDialog(`${charName} · AI 수정 지시`, `<form class="stack-form" data-form="ai-char-revise">
+    <p class="field-hint">원하는 수정 방향을 적어 주면 지정된 캐릭터 프로필 AI가 내용을 고쳐 줍니다.</p>
+    <div class="ai-preset-chips">${presets.map((p) => `<button type="button" class="tag preset-chip" data-action="fill-char-preset" data-value="${escape(p)}">${escape(p)}</button>`).join('')}</div>
+    ${textArea('수정 지시', 'instruction', 'required maxlength="1500" rows="4" placeholder="예: 성격을 좀 더 능글맞고 여유 있게 바꾸고, 주인공한테만 살짝 다정한 면을 추가해줘"')}
+    <div class="spoiler-warning-actions">
+      <button type="button" class="outline" data-action="close">취소</button>
+      ${submit('AI로 수정하기')}
+    </div>
+  </form>`);
+  const area = modal.querySelector('form[data-form="ai-char-revise"] textarea[name="instruction"]');
+  if (area && savedCharReviseInstruction) area.value = savedCharReviseInstruction;
+}
+
+async function runAiEdit({ mode, instruction }) {
+  if (!hasKey) { openSettings(); show('먼저 AI 연결 설정에서 키를 저장해 주세요.'); return; }
+  if (!editorDraft || !episode) return;
+  const payload = {
+    mode,
+    instruction,
+    title: editorDraft.title,
+    body: editorDraft.body,
+    ...(mode === 'selection' && editorSelection ? {
+      selectedText: editorSelection.text,
+      selectionStart: editorSelection.start,
+      selectionEnd: editorSelection.end,
+    } : {}),
+  };
+  const res = await withAiProgress(
+    mode === 'selection' ? '선택 문장 AI 수정' : '전체 본문 AI 수정',
+    'AI가 수정안을 작성하는 중…',
+    (signal) => api(`${root()}/episodes/${episode.number}/ai-edit`, payload, { signal }),
+  );
+  if (!res) return;
+  pendingAiRevision = mode === 'selection'
+    ? {
+      mode: 'selection',
+      selectedText: editorSelection.text,
+      selectionStart: editorSelection.start,
+      selectionEnd: editorSelection.end,
+      revisedText: res.revised,
+      explanation: res.explanation || '',
+    }
+    : {
+      mode: 'full',
+      originalTitle: editorDraft.title,
+      originalBody: editorDraft.body,
+      revisedTitle: res.title,
+      revisedBody: res.body,
+      explanation: res.explanation || '',
+    };
+  aiDiffDialog(pendingAiRevision);
+}
+
 document.addEventListener('click', async (event) => {
   const element = event.target.closest('[data-action]');
   if (!element || element.disabled) return;
@@ -1321,9 +1756,44 @@ document.addEventListener('click', async (event) => {
         break;
       }
       case 'remove-card': element.closest('.editor-card')?.remove(); break;
+      case 'ai-char-generate': {
+        if (!hasKey) { openSettings(); show('먼저 AI 연결 설정에서 키를 저장해 주세요.'); return; }
+        const cardEl = element.closest('[data-character-card]');
+        if (!cardEl) break;
+        element.disabled = true;
+        const payload = collectCharacterAiPayload(cardEl);
+        const result = await withAiProgress(
+          '캐릭터 프로필 AI 작성',
+          'AI가 캐릭터 프로필을 작성하는 중…',
+          (signal) => api('/api/ai/character', payload, { signal }),
+        );
+        if (!result) break;
+        applyCharacterProfileToCard(cardEl, result);
+        show('AI가 캐릭터 프로필을 작성했어요. 마음에 들지 않으면 AI 수정 지시를 눌러 다듬어 보세요.');
+        break;
+      }
+      case 'cancel-ai-request': {
+        if (activeAiController) activeAiController.abort();
+        else if (modal.open) modal.close();
+        break;
+      }
+      case 'ai-char-revise': {
+        if (!hasKey) { openSettings(); show('먼저 AI 연결 설정에서 키를 저장해 주세요.'); return; }
+        const cardEl = element.closest('[data-character-card]');
+        if (cardEl) characterReviseDialog(cardEl);
+        break;
+      }
+      case 'fill-char-preset': {
+        const area = modal.querySelector('form[data-form="ai-char-revise"] textarea[name="instruction"]');
+        if (area) { area.value = value || ''; area.focus(); }
+        break;
+      }
       case 'settings': openSettings(); break;
       case 'search': if (page[0] === 'search') app.querySelector('.search-form input')?.focus(); else location.hash = 'search'; break;
-      case 'close': modal.close(); break;
+      case 'close':
+        if (activeAiController) activeAiController.abort();
+        else modal.close();
+        break;
       case 'back': if (history.length > 1) history.back(); else location.hash = 'home'; break;
       case 'menu': openDialog('메뉴', `<nav class="dialog-links">${nav()}<button data-action="create">작품등록</button><button data-action="authors">작가 관리</button><button data-action="settings">AI 연결 설정</button><button data-action="refresh">작품 폴더 새로고침</button></nav>`); break;
       case 'genre': listingGenre = value; featureIndex = 0; render(); break;
@@ -1343,19 +1813,14 @@ document.addEventListener('click', async (event) => {
       case 'memoria': await memoriaDialog(); break;
       case 'plan': spoilerWarningDialog(); break;
       case 'plan-confirm': await planDialog(); break;
-      case 'work-schedule': {
-        const mode = fields.scheduleMode || 'manual';
-        const enabled = mode === 'manual' ? false : (fields.scheduleEnabled !== undefined ? Boolean(fields.scheduleEnabled) : true);
-        await api(`${root()}/schedule`, {
-          mode,
-          enabled,
-          hours: Number(fields.scheduleHours || 6),
-          time: fields.scheduleTime || '22:00',
-          maxPerDay: Number(fields.scheduleMaxPerDay || 2),
-        });
+      case 'plan-edit': planEditDialog(cachedPlanData); break;
+      case 'delete-work': if (work) deleteWorkDialog(work); break;
+      case 'delete-work-confirm': {
+        element.disabled = true;
+        await api(`${root(id)}/delete`, {});
         modal.close();
-        await load();
-        show(mode === 'manual' || !enabled ? '이 작품의 자동 연재를 껐어요.' : '이 작품의 자동 연재 주기를 저장했어요.');
+        location.hash = 'home';
+        show('작품을 삭제했어요.');
         break;
       }
       case 'gift': giftDialog(id); break;
@@ -1375,6 +1840,115 @@ document.addEventListener('click', async (event) => {
       }
       case 'comment-tool': show('로컬 서재에서는 차단·신고 기능이 동작하지 않아요.'); break;
       case 'reader-settings': readerDialog(); break;
+      case 'enter-editor': {
+        if (!episode) break;
+        editorEntryScrollY = window.scrollY;
+        readerEditMode = true;
+        readerHudOpen = false;
+        editorDraft = { title: episode.title || '', body: episode.body || '', note: episode.note || '' };
+        editorUndoStack = [];
+        editorSelection = null;
+        pendingAiRevision = null;
+        savedSelectionInstruction = '';
+        render();
+        window.scrollTo(0, 0);
+        break;
+      }
+      case 'exit-editor': {
+        if (isEditorDirty() && !window.confirm('저장하지 않은 수정 내용이 있어요. 저장하지 않고 읽기 모드로 돌아갈까요?')) break;
+        readerEditMode = false;
+        editorDraft = null;
+        editorUndoStack = [];
+        editorSelection = null;
+        pendingAiRevision = null;
+        savedSelectionInstruction = '';
+        render();
+        window.scrollTo(0, editorEntryScrollY);
+        break;
+      }
+      case 'editor-undo': {
+        const prev = editorUndoStack.pop();
+        if (!prev) break;
+        editorDraft = prev;
+        editorSelection = null;
+        render();
+        show('이전 내용으로 되돌렸어요.');
+        break;
+      }
+      case 'editor-save': {
+        if (!editorDraft || !episode) break;
+        element.disabled = true;
+        const res = await api(`${root()}/episodes/${episode.number}/edit`, editorDraft);
+        episode = res.episode;
+        const metaRow = work?.episodes?.find((e) => e.number === episode.number);
+        if (metaRow) { metaRow.title = episode.title; metaRow.length = episode.body.length; }
+        editorDraft = { title: episode.title || '', body: episode.body || '', note: episode.note || '' };
+        updateEditorChrome();
+        show('회차 수정 내용을 저장했어요.');
+        break;
+      }
+      case 'editor-resync': {
+        if (!hasKey) { openSettings(); show('먼저 AI 연결 설정에서 키를 저장해 주세요.'); return; }
+        if (!editorDraft || !episode) break;
+        element.disabled = true;
+        if (isEditorDirty()) {
+          const saved = await api(`${root()}/episodes/${episode.number}/edit`, editorDraft);
+          episode = saved.episode;
+          const metaRow = work?.episodes?.find((e) => e.number === episode.number);
+          if (metaRow) { metaRow.title = episode.title; metaRow.length = episode.body.length; }
+          editorDraft = { title: episode.title || '', body: episode.body || '', note: episode.note || '' };
+          updateEditorChrome();
+        }
+        const res = await withAiProgress(
+          '요약 · 연재설정 AI 재정리',
+          `${episode.number}화 수정 본문을 바탕으로 요약과 연재 설정을 다시 정리하는 중…`,
+          (signal) => api(`${root()}/episodes/${episode.number}/resync`, {}, { signal }),
+        );
+        if (res) show(`${episode.number}화의 요약과 연재 설정을 최신 본문에 맞게 다시 정리했어요.`);
+        break;
+      }
+      case 'open-ai-full': aiFullEditDialog(); break;
+      case 'fill-ai-preset': {
+        const area = modal.querySelector('form[data-form="ai-full-edit"] textarea[name="instruction"]');
+        if (area) { area.value = value || ''; savedFullEditInstruction = area.value; area.focus(); }
+        break;
+      }
+      case 'run-ai-selection': {
+        if (!editorSelection?.text?.trim()) { show('먼저 본문에서 수정할 문장을 드래그해 선택해 주세요.'); break; }
+        const instEl = app.querySelector('[data-selection-instruction]');
+        if (instEl) savedSelectionInstruction = instEl.value;
+        const instruction = instEl?.value?.trim() || '문맥과 캐릭터 말투에 어울리게 더 자연스럽고 매끄럽게 다듬어줘';
+        element.disabled = true;
+        await runAiEdit({ mode: 'selection', instruction });
+        break;
+      }
+      case 'apply-ai-edit': {
+        if (!pendingAiRevision || !editorDraft) break;
+        editorUndoStack.push({ ...editorDraft });
+        if (editorUndoStack.length > 20) editorUndoStack.shift();
+        if (pendingAiRevision.mode === 'selection') {
+          const { selectionStart, selectionEnd, selectedText, revisedText } = pendingAiRevision;
+          const current = editorDraft.body;
+          if (current.slice(selectionStart, selectionEnd) === selectedText) {
+            editorDraft.body = current.slice(0, selectionStart) + revisedText + current.slice(selectionEnd);
+          } else {
+            const idx = current.indexOf(selectedText);
+            if (idx >= 0) editorDraft.body = current.slice(0, idx) + revisedText + current.slice(idx + selectedText.length);
+            else { show('원문이 이미 변경되어 선택 구간을 찾지 못했어요.'); break; }
+          }
+          savedSelectionInstruction = '';
+        } else {
+          editorDraft.title = pendingAiRevision.revisedTitle;
+          editorDraft.body = pendingAiRevision.revisedBody;
+          savedFullEditInstruction = '';
+        }
+        editorSelection = null;
+        pendingAiRevision = null;
+        modal.close();
+        render();
+        show('수정안을 에디터에 적용했어요. 확인 후 저장을 눌러 주세요.');
+        break;
+      }
       case 'to-comments': document.querySelector('#comments')?.scrollIntoView({ behavior: 'smooth' }); break;
       case 'refresh': modal.close(); await load(); show('작품 폴더를 다시 읽었어요.'); break;
       case 'generate': element.disabled = true; await requestEpisode(page[1]); break;
@@ -1430,8 +2004,10 @@ document.addEventListener('submit', async (event) => {
         const total = fields.length === 'auto'
           ? null
           : Number(fields.length === 'custom' ? fields.customLength : fields.length);
+        const selectedPreset = fields.authorPreset ? authors.find((a) => a.id === fields.authorPreset) : null;
         const { id } = await api('/api/works', {
           ...fields,
+          ...(selectedPreset?.chapterTitleStyle ? { chapterTitleStyle: selectedPreset.chapterTitleStyle } : {}),
           adult: fields.adult === '1',
           authorChattiness: Number(fields.authorChattiness ?? 50),
           characters: collectCharacters(form),
@@ -1485,7 +2061,9 @@ document.addEventListener('submit', async (event) => {
         break;
       }
       case 'settings': {
-        const roleNames = ['story', 'chapters', 'outline', 'writer', 'editor', 'memoria', 'reader'];
+        const roleNames = Object.keys(settingsData?.rolesMeta || {
+          story: 1, chapters: 1, outline: 1, writer: 1, editor: 1, memoria: 1, reader: 1, character: 1,
+        });
         const roles = Object.fromEntries(roleNames.map((name) => {
           const defaultSys = (settingsData?.rolesMeta?.[name]?.prompt || '').trim();
           const editedSys = (fields[`${name}-systemPrompt`] || '').trim();
@@ -1505,6 +2083,7 @@ document.addEventListener('submit', async (event) => {
           autoPublish: Boolean(fields.autoPublish),
           advancedMode: Boolean(fields.advancedMode),
           reviewEpisodes: Boolean(fields.reviewEpisodes),
+          previousBodyMaxChars: Number(fields.previousBodyMaxChars || 20000),
           memoriaEnabled: Boolean(fields.memoriaEnabled),
           memoriaTrigger: fields.memoriaTrigger || 'tokens',
           memoriaEveryEpisodes: Number(fields.memoriaEveryEpisodes || 5),
@@ -1560,6 +2139,54 @@ document.addEventListener('submit', async (event) => {
         await load();
         show('댓글을 등록했어요.');
         break;
+      case 'plan-edit': {
+        const basePlan = cachedPlanData?.plan;
+        const chapters = (basePlan?.chapters || []).map((ch, idx) => ({
+          title: fields[`chapter-title-${idx}`] ?? ch.title,
+          arc: fields[`chapter-arc-${idx}`] ?? ch.arc,
+        }));
+        const outlines = {};
+        for (const [startKey, list] of Object.entries(basePlan?.outlines || {})) {
+          if (!Array.isArray(list)) continue;
+          if (fields[`reset-outline-${startKey}`]) {
+            outlines[startKey] = null;
+          } else {
+            outlines[startKey] = list.map((entry, eIdx) => ({
+              phase: fields[`outline-phase-${startKey}-${eIdx}`] ?? entry.phase,
+              synopsis: fields[`outline-synopsis-${startKey}-${eIdx}`] ?? entry.synopsis,
+            }));
+          }
+        }
+        await api(`${root()}/plan`, { blurb: fields.blurb, plot: fields.plot, chapters, outlines });
+        await load();
+        await planDialog();
+        show('연재 계획을 저장했어요.');
+        break;
+      }
+      case 'ai-char-revise': {
+        const instruction = (fields.instruction || '').trim();
+        if (!instruction) throw new Error('수정 지시를 입력해 주세요.');
+        if (!activeCharacterCard || !activeCharacterCard.isConnected) throw new Error('수정할 캐릭터 카드를 찾을 수 없어요.');
+        savedCharReviseInstruction = instruction;
+        const payload = collectCharacterAiPayload(activeCharacterCard, instruction);
+        const result = await withAiProgress(
+          '캐릭터 프로필 AI 수정',
+          'AI가 지시에 맞게 캐릭터 프로필을 수정하는 중…',
+          (signal) => api('/api/ai/character', payload, { signal }),
+        );
+        if (!result) break;
+        savedCharReviseInstruction = '';
+        applyCharacterProfileToCard(activeCharacterCard, result);
+        show('AI가 캐릭터 프로필을 수정했어요.');
+        break;
+      }
+      case 'ai-full-edit': {
+        const instruction = (fields.instruction || '').trim();
+        if (!instruction) throw new Error('수정 지시를 입력해 주세요.');
+        savedFullEditInstruction = instruction;
+        await runAiEdit({ mode: 'full', instruction });
+        break;
+      }
       case 'search': term = fields.query.trim(); render(); break;
     }
   } catch (error) {
@@ -1568,7 +2195,25 @@ document.addEventListener('submit', async (event) => {
   } finally { if (button?.isConnected) button.disabled = false; }
 });
 
-window.addEventListener('hashchange', () => { void navigate(); });
+modal.addEventListener('cancel', () => {
+  if (activeAiController) activeAiController.abort();
+});
+
+window.addEventListener('hashchange', (event) => {
+  if (suppressHashGuard) { suppressHashGuard = false; return; }
+  if (readerEditMode && isEditorDirty() && !window.confirm('저장하지 않은 에디터 수정 내용이 있어요. 저장하지 않고 이동할까요?')) {
+    const prevHash = new URL(event.oldURL).hash;
+    if (prevHash !== location.hash) {
+      suppressHashGuard = true;
+      location.hash = prevHash;
+    }
+    return;
+  }
+  void navigate();
+});
+window.addEventListener('beforeunload', (event) => {
+  if (readerEditMode && isEditorDirty()) { event.preventDefault(); event.returnValue = ''; }
+});
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden && session && !modal.open && !document.activeElement?.matches('input, textarea, select')) void load().catch(() => {});
 });
@@ -1580,7 +2225,7 @@ setInterval(() => {
 }, 5000);
 
 setInterval(async () => {
-  if (!session || requesting || document.hidden || modal.open || page[0] === 'create' || page[0] === 'lore' || page[0] === 'settings' || document.activeElement?.matches('input, textarea, select')) return;
+  if (!session || requesting || document.hidden || modal.open || page[0] === 'create' || page[0] === 'lore' || page[0] === 'settings' || readerEditMode || document.activeElement?.matches('input, textarea, select')) return;
   if (!work?.job?.running && !works.some((item) => item.job?.running)) return;
   requesting = true;
   try { await load(); } catch { /* Transient failures are retried on the next poll. */ }

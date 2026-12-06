@@ -5,10 +5,10 @@ import { spawn } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  atomicWrite, addRecord, defaultLibrary, deviceFile, episodeFile, episodeNumbers, InputError,
+  atomicWrite, addRecord, defaultLibrary, deleteWorkDir, deviceFile, episodeFile, episodeNumbers, InputError,
   isId, libraryPath, names, readEpisodes, readJson, readPublications, readWork, records, saveKey, secretStatus, workDir, writeJson,
 } from './lib/storage.mjs';
-import { connect, generateEpisode, generateReaders, normalizeBase, OPENAI_BASE, roles } from './lib/generation.mjs';
+import { connect, generateCharacterProfile, generateEpisode, generateReaders, normalizeBase, OPENAI_BASE, resyncEpisodeMeta, reviseEpisodeText, roles } from './lib/generation.mjs';
 import { qnaStatus, rankingPeriods, readerQuota, simulateAudience, TODAY_BEST_MIN_EPISODES } from './lib/audience.mjs';
 import { emptyMemoria, MEMORIA_CREDITS, normalizeMemoria } from './lib/memoria.mjs';
 
@@ -31,6 +31,7 @@ const defaults = {
   readerComments: true, allowNegativeComments: true, reviewEpisodes: false,
   autoPublish: true, advancedMode: false,
   memoriaEnabled: false, memoriaTrigger: 'tokens', memoriaEveryEpisodes: 5, memoriaTokenThreshold: 20000,
+  previousBodyMaxChars: 20000,
   roles: Object.fromEntries(Object.keys(roles).map((role) => [role, { model: '', reasoningEffort: '', systemPrompt: '', prompt: '' }])),
 };
 
@@ -118,6 +119,16 @@ async function requestJson(request) {
   throw new InputError('입력 내용을 읽을 수 없어요.');
 }
 
+function requestAbortSignal(request, response) {
+  const controller = new AbortController();
+  const onAbort = () => {
+    if (!response.writableEnded) controller.abort();
+  };
+  request.once('aborted', onAbort);
+  response.once('close', onAbort);
+  return controller.signal;
+}
+
 function serialize(key, action) {
   const operation = (mutations.get(key) || Promise.resolve()).catch(() => {}).then(action);
   mutations.set(key, operation);
@@ -202,6 +213,7 @@ async function createWork(root, input) {
     authorPersona: str(input.authorPersona, 1500),
     authorChattiness: Number.isFinite(Number(input.authorChattiness)) ? Math.min(100, Math.max(0, Math.round(Number(input.authorChattiness)))) : 50,
     writingStyle: str(input.writingStyle, 1500),
+    ...(['number', 'title'].includes(input.chapterTitleStyle) ? { chapterTitleStyle: input.chapterTitleStyle } : {}),
     worldview: str(input.worldview, 8000),
     characters: sanitizeCharacters(input.characters),
     worldInfo: sanitizeWorldInfo(input.worldInfo),
@@ -226,7 +238,7 @@ async function workRoute(request, response, settings, id, action) {
   const work = await readWork(dir);
   if (!work) throw new InputError('작품을 찾을 수 없어요.', 404);
   const get = request.method === 'GET';
-  const episodeRoute = action.match(/^episodes\/(\d{1,4})(?:\/(comments|readers|read|like|bookmark))?$/);
+  const episodeRoute = action.match(/^episodes\/(\d{1,4})(?:\/(comments|readers|read|like|bookmark|edit|ai-edit|resync))?$/);
   if (get && !action) {
     const [episodes, plan] = await Promise.all([readEpisodes(dir), readJson(path.join(dir, 'plan.json'), {})]);
     const [conflictEntries, commentCounts] = await Promise.all([
@@ -273,9 +285,72 @@ async function workRoute(request, response, settings, id, action) {
       authorPersona: authorPersona || plan?.story?.authorPersona || '',
       authorChattiness: Number.isFinite(Number(authorChattiness)) ? Math.min(100, Math.max(0, Math.round(Number(authorChattiness)))) : 50,
       writingStyle: writingStyle || plan?.story?.writingStyle || '',
-      chapterTitleStyle: plan?.story?.chapterTitleStyle || '',
+      chapterTitleStyle: work.chapterTitleStyle || plan?.story?.chapterTitleStyle || '',
       schedule: work.schedule || { mode: 'manual', hours: 6, time: '22:00', maxPerDay: 2, nextAt: null },
       worldview, characters, worldInfo, protagonist, supportingCast,
+    });
+  }
+  if (!get && action === 'plan') {
+    if (jobs.get(dir)?.running) throw new InputError('현재 회차를 집필 중이에요. 완료된 후 연재 계획을 수정해 주세요.', 409);
+    const input = await requestJson(request);
+    return serialize(dir, async () => {
+      if (jobs.get(dir)?.running) throw new InputError('현재 회차를 집필 중이에요. 완료된 후 연재 계획을 수정해 주세요.', 409);
+      const planPath = path.join(dir, 'plan.json');
+      const currentPlan = await readJson(planPath);
+      if (!currentPlan?.story) throw new InputError('아직 AI가 작성한 연재 계획이 없어요.');
+      const nextStory = {
+        ...currentPlan.story,
+        ...(typeof input.blurb === 'string' ? { blurb: str(input.blurb, 1500, true) } : {}),
+        ...(typeof input.plot === 'string' ? { plot: str(input.plot, 16000, true) } : {}),
+      };
+      const currentChapters = Array.isArray(currentPlan.chapters) ? currentPlan.chapters : [];
+      const nextChapters = Array.isArray(input.chapters)
+        ? currentChapters.map((ch, idx) => {
+          const edited = input.chapters[idx];
+          if (!edited || typeof edited !== 'object') return ch;
+          return {
+            ...ch,
+            title: typeof edited.title === 'string' ? str(edited.title, 120, true) : ch.title,
+            arc: typeof edited.arc === 'string' ? str(edited.arc, 4000, true) : ch.arc,
+          };
+        })
+        : currentChapters;
+      const validPhases = ['기', '승', '전', '결'];
+      const publishedNums = await episodeNumbers(dir);
+      const latestPublished = publishedNums.at(-1) || 0;
+      const currentOutlines = currentPlan.outlines && typeof currentPlan.outlines === 'object' ? { ...currentPlan.outlines } : {};
+      if (input.outlines && typeof input.outlines === 'object' && !Array.isArray(input.outlines)) {
+        for (const [startKey, list] of Object.entries(input.outlines)) {
+          const existingList = currentOutlines[startKey];
+          if (!Array.isArray(existingList)) continue;
+          if (list === null) {
+            const kept = existingList.filter((entry) => entry.number <= latestPublished);
+            if (kept.length) currentOutlines[startKey] = kept;
+            else delete currentOutlines[startKey];
+            continue;
+          }
+          if (!Array.isArray(list)) continue;
+          currentOutlines[startKey] = existingList.map((entry, idx) => {
+            const edited = list[idx];
+            if (!edited || typeof edited !== 'object') return entry;
+            const phase = validPhases.includes(edited.phase) ? edited.phase : entry.phase;
+            const synopsis = typeof edited.synopsis === 'string' ? str(edited.synopsis, 3000, true) : entry.synopsis;
+            return { ...entry, phase, synopsis };
+          });
+        }
+      }
+      const updatedPlan = { ...currentPlan, story: nextStory, chapters: nextChapters, outlines: currentOutlines };
+      await writeJson(planPath, updatedPlan);
+      return json(response, { saved: true, plan: updatedPlan });
+    });
+  }
+  if (!get && action === 'delete') {
+    if (jobs.get(dir)?.running) throw new InputError('현재 이 작품의 AI 작업이 진행 중이에요. 완료된 후 삭제해 주세요.', 409);
+    return serialize(dir, async () => {
+      if (jobs.get(dir)?.running) throw new InputError('현재 이 작품의 AI 작업이 진행 중이에요. 완료된 후 삭제해 주세요.', 409);
+      jobs.delete(dir);
+      await deleteWorkDir(dir);
+      return json(response, { deleted: true });
     });
   }
   if (get && action === 'memoria') {
@@ -348,16 +423,23 @@ async function workRoute(request, response, settings, id, action) {
     return saveReading(dir, response, (prefs) => { prefs.favorite = Boolean(favorite); });
   }
   if (!get && action === 'generate') {
-    if (jobs.get(dir)?.running) return json(response, { started: false }, 202);
+    const claimed = await serialize(dir, async () => {
+      if (jobs.get(dir)?.running) return false;
+      const latestWork = await readWork(dir);
+      if (!latestWork) throw new InputError('작품을 찾을 수 없어요.', 404);
+      jobs.set(dir, { running: true, stage: 'AI 연결을 준비하는 중' });
+      return latestWork;
+    });
+    if (!claimed) return json(response, { started: false }, 202);
     background(dir, async (report) => {
       const episodes = await readEpisodes(dir);
       const plan = await readJson(path.join(dir, 'plan.json'));
-      const targetTotal = work.total || plan?.story?.total || null;
+      const targetTotal = claimed.total || plan?.story?.total || null;
       if (episodes.some((item, index) => item.number !== index + 1)) throw new InputError('동기화 중 빠진 회차가 있어요. 동기화가 끝난 후 다시 시도해 주세요.');
       if (targetTotal && episodes.length >= targetTotal) throw new InputError('이미 목표 회차까지 완결됐어요.');
       const ask = await connect(settings);
       const episode = await generateEpisode({
-        dir, work, episodes, ask, report,
+        dir, work: claimed, episodes, ask, report,
         reviewEnabled: Boolean(settings.reviewEpisodes),
         memoriaEnabled: Boolean(settings.memoriaEnabled),
         memoriaOptions: {
@@ -365,10 +447,11 @@ async function workRoute(request, response, settings, id, action) {
           everyEpisodes: settings.memoriaEveryEpisodes,
           tokenThreshold: settings.memoriaTokenThreshold,
         },
+        previousBodyMaxChars: settings.previousBodyMaxChars || 20000,
       });
       if (settings.readerComments) {
         report(`${episode.number}화에 AI 독자가 댓글을 다는 중`);
-        await generateReaders({ dir, work, episodes, episode, ask, allowNegative: Boolean(settings.allowNegativeComments) });
+        await generateReaders({ dir, work: claimed, episodes, episode, ask, allowNegative: Boolean(settings.allowNegativeComments) });
       }
     });
     return json(response, { started: true }, 202);
@@ -393,11 +476,18 @@ async function workRoute(request, response, settings, id, action) {
     return json(response, await addRecord(commentsDir, { from: str(input.from, 40) || '나', text: str(input.text, 1000, true), by: 'user' }), 201);
   }
   if (!get && part === 'readers') {
-    if (jobs.get(dir)?.running) return json(response, { started: false }, 202);
+    const claimed = await serialize(dir, async () => {
+      if (jobs.get(dir)?.running) return false;
+      const latestWork = await readWork(dir);
+      if (!latestWork) throw new InputError('작품을 찾을 수 없어요.', 404);
+      jobs.set(dir, { running: true, stage: 'AI 연결을 준비하는 중' });
+      return latestWork;
+    });
+    if (!claimed) return json(response, { started: false }, 202);
     background(dir, async (report) => {
       const ask = await connect(settings);
       report(`${number}화에 AI 독자가 댓글을 다는 중`);
-      await generateReaders({ dir, work, episode, ask, episodes: await readEpisodes(dir), allowNegative: Boolean(settings.allowNegativeComments) });
+      await generateReaders({ dir, work: claimed, episode, ask, episodes: await readEpisodes(dir), allowNegative: Boolean(settings.allowNegativeComments) });
     });
     return json(response, { started: true }, 202);
   }
@@ -416,6 +506,66 @@ async function workRoute(request, response, settings, id, action) {
     if (prefs.bookmarks[number]) delete prefs.bookmarks[number];
     else prefs.bookmarks[number] = now();
   });
+  if (!get && part === 'edit') {
+    if (jobs.get(dir)?.running) throw new InputError('현재 이 작품의 AI 작업이 진행 중이에요. 완료된 후 저장해 주세요.', 409);
+    const input = await requestJson(request);
+    const title = str(input.title, 120, true);
+    const body = str(input.body, 24000, true);
+    const note = str(input.note, 3000);
+    return serialize(dir, async () => {
+      if (jobs.get(dir)?.running) throw new InputError('현재 이 작품의 AI 작업이 진행 중이에요. 완료된 후 저장해 주세요.', 409);
+      const epPath = episodeFile(dir, number);
+      const current = await readJson(epPath);
+      if (!current) throw new InputError('회차를 찾을 수 없어요.', 404);
+      const updated = { ...current, title, body, note, editedAt: now() };
+      await writeJson(epPath, updated);
+      const { date, finale, answers } = updated;
+      return json(response, { saved: true, episode: { number, title, body, note, date, finale, answers } });
+    });
+  }
+  if (!get && part === 'ai-edit') {
+    const input = await requestJson(request);
+    const mode = input.mode === 'selection' ? 'selection' : 'full';
+    const instruction = str(input.instruction, 1500, true);
+    const title = str(input.title ?? episode.title, 120);
+    const body = str(input.body ?? episode.body, 24000, true);
+    let selectedText = '';
+    let beforeContext = '';
+    let afterContext = '';
+    if (mode === 'selection') {
+      selectedText = str(input.selectedText, 6000, true);
+      const start = Number.isInteger(input.selectionStart) && input.selectionStart >= 0 ? input.selectionStart : body.indexOf(selectedText);
+      const end = Number.isInteger(input.selectionEnd) && input.selectionEnd >= start ? input.selectionEnd : (start >= 0 ? start + selectedText.length : -1);
+      if (start >= 0 && end >= start) {
+        beforeContext = body.slice(Math.max(0, start - 600), start);
+        afterContext = body.slice(end, Math.min(body.length, end + 600));
+      }
+    }
+    const signal = requestAbortSignal(request, response);
+    const ask = await connect(settings, signal);
+    const proposal = await reviseEpisodeText({
+      dir, work, episodeNumber: number, mode, instruction, title, body,
+      selectedText, beforeContext, afterContext, ask,
+    });
+    return json(response, proposal);
+  }
+  if (!get && part === 'resync') {
+    if (jobs.get(dir)?.running) throw new InputError('현재 이 작품의 AI 작업이 진행 중이에요. 완료된 후 다시 시도해 주세요.', 409);
+    const signal = requestAbortSignal(request, response);
+    const ask = await connect(settings, signal);
+    const currentEp = await readJson(episodeFile(dir, number));
+    if (!currentEp) throw new InputError('회차를 찾을 수 없어요.', 404);
+    const meta = await resyncEpisodeMeta({ dir, episode: currentEp, ask });
+    if (signal.aborted) throw new InputError('요청이 취소되었어요.', 499);
+    return serialize(dir, async () => {
+      const epPath = episodeFile(dir, number);
+      const latest = await readJson(epPath);
+      if (!latest) throw new InputError('회차를 찾을 수 없어요.', 404);
+      if (latest.body !== currentEp.body) throw new InputError('재정리 중 본문이 변경되었어요. 다시 시도해 주세요.', 409);
+      await writeJson(epPath, { ...latest, summary: meta.summary, continuity: meta.continuity });
+      return json(response, { saved: true, ...meta });
+    });
+  }
   throw new InputError('페이지를 찾을 수 없어요.', 404);
 }
 
@@ -477,6 +627,7 @@ const server = http.createServer(async (request, response) => {
           memoriaTrigger: input.memoriaTrigger === 'episodes' ? 'episodes' : 'tokens',
           memoriaEveryEpisodes: Math.max(1, Math.min(50, Math.round(Number(input.memoriaEveryEpisodes) || 5))),
           memoriaTokenThreshold: Math.max(2000, Math.min(200000, Math.round(Number(input.memoriaTokenThreshold) || 20000))),
+          previousBodyMaxChars: Math.max(2000, Math.min(200000, Math.round(Number(input.previousBodyMaxChars) || 20000))),
           roles: Object.fromEntries(Object.keys(roles).map((key) => [key, {
             model: str(input.roles?.[key]?.model, 100),
             reasoningEffort: reasoningLevels.includes(input.roles?.[key]?.reasoningEffort) ? input.roles[key].reasoningEffort : '',
@@ -489,6 +640,37 @@ const server = http.createServer(async (request, response) => {
         await writeJson(settingsFile, next);
         return json(response, { saved: true });
       });
+    }
+    if (url.pathname === '/api/ai/character' && method === 'POST') {
+      const input = await requestJson(request);
+      const rawChar = input.character && typeof input.character === 'object' ? input.character : {};
+      const character = {
+        role: characterRoles.includes(rawChar.role) ? rawChar.role : '주인공',
+        name: str(rawChar.name, 60),
+        blPosition: blPositions.includes(rawChar.blPosition) ? rawChar.blPosition : '',
+        profile: str(rawChar.profile, 6000),
+        relation: str(rawChar.relation, 1500),
+      };
+      const otherCharacters = Array.isArray(input.otherCharacters)
+        ? input.otherCharacters.slice(0, 20).map((c) => ({
+          role: characterRoles.includes(c?.role) ? c.role : '주요 인물',
+          name: str(c?.name, 60),
+          profile: str(c?.profile, 600),
+          relation: str(c?.relation, 300),
+        })).filter((c) => c.name || c.profile)
+        : [];
+      const workContext = {
+        title: str(input.title, 100),
+        genre: genres.includes(input.genre) ? input.genre : '',
+        adult: Boolean(input.adult),
+        premise: str(input.premise, 10000),
+        worldview: str(input.worldview, 8000),
+        writingStyle: str(input.writingStyle, 1500),
+      };
+      const instruction = str(input.instruction, 1500);
+      const signal = requestAbortSignal(request, response);
+      const ask = await connect(settings, signal);
+      return json(response, await generateCharacterProfile({ workContext, character, otherCharacters, instruction, ask }));
     }
     if (url.pathname === '/api/authors') {
       if (method === 'GET') return json(response, { authors: await readAuthors(settings.library) });
@@ -575,15 +757,21 @@ async function tickAutoPublish() {
         autoToday: nextCount,
         nextAt: computeNextPublishAt(sched, nowMs, { doubleDrop }),
       };
-      await serialize(dir, async () => {
+      const claimedWork = await serialize(dir, async () => {
+        if (jobs.get(dir)?.running) return null;
         const current = await readWork(dir);
-        if (current) await writeJson(path.join(dir, 'work.json'), { ...current, schedule: updatedSchedule });
+        if (!current) return null;
+        const updatedWork = { ...current, schedule: updatedSchedule };
+        await writeJson(path.join(dir, 'work.json'), updatedWork);
+        jobs.set(dir, { running: true, stage: '자동 연재 준비 중' });
+        return updatedWork;
       });
+      if (!claimedWork) continue;
       background(dir, async (report) => {
         const currentEpisodes = await readEpisodes(dir);
         const ask = await connect(settings);
         const episode = await generateEpisode({
-          dir, work, episodes: currentEpisodes, ask, report,
+          dir, work: claimedWork, episodes: currentEpisodes, ask, report,
           reviewEnabled: Boolean(settings.reviewEpisodes),
           memoriaEnabled: Boolean(settings.memoriaEnabled),
           memoriaOptions: {
@@ -591,6 +779,7 @@ async function tickAutoPublish() {
             everyEpisodes: settings.memoriaEveryEpisodes,
             tokenThreshold: settings.memoriaTokenThreshold,
           },
+          previousBodyMaxChars: settings.previousBodyMaxChars || 20000,
           scheduleNote: lateExcuse,
         });
         if (settings.readerComments) {
