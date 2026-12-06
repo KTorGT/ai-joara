@@ -78,9 +78,9 @@ async function readAuthors(root) {
 }
 
 function sanitizeAuthor(input, existing = null) {
-  const name = str(input.name, 40, true);
-  const persona = str(input.persona, 1500);
-  const writingStyle = str(input.writingStyle, 1500);
+  const name = str(input.name, Infinity, true);
+  const persona = str(input.persona);
+  const writingStyle = str(input.writingStyle);
   const chattiness = Number.isFinite(Number(input.chattiness)) ? Math.min(100, Math.max(0, Math.round(Number(input.chattiness)))) : (existing?.chattiness ?? 50);
   const chapterTitleStyle = ['number', 'title'].includes(input.chapterTitleStyle) ? input.chapterTitleStyle : (existing?.chapterTitleStyle || '');
   return {
@@ -113,9 +113,10 @@ function normalizeSiteUrl(value) {
   return parsed.origin;
 }
 
-function str(value, limit, required = false) {
+function str(value, limit = Infinity, required = false) {
   const text = typeof value === 'string' ? value.trim() : '';
-  if ((required && !text) || text.length > limit) throw new InputError(`입력 내용은 ${required ? '1~' : '최대 '}${limit}자로 작성해 주세요.`);
+  if (required && !text) throw new InputError('필수 입력 내용을 작성해 주세요.');
+  if (Number.isFinite(limit) && text.length > limit) throw new InputError(`입력 내용은 ${required ? '1~' : '최대 '}${limit}자로 작성해 주세요.`);
   return text;
 }
 
@@ -193,11 +194,11 @@ function background(dir, task) {
 function sanitizeCharacters(list) {
   if (!Array.isArray(list)) return [];
   const items = [];
-  for (const raw of list.slice(0, 40)) {
+  for (const raw of list) {
     if (!raw || typeof raw !== 'object') continue;
-    const name = str(raw.name, 60);
-    const profile = str(raw.profile, 6000);
-    const relation = str(raw.relation, 1500);
+    const name = str(raw.name);
+    const profile = str(raw.profile);
+    const relation = str(raw.relation);
     if (!name && !profile && !relation) continue;
     const role = characterRoles.includes(raw.role) ? raw.role : '주요 인물';
     const blPosition = blPositions.includes(raw.blPosition) ? raw.blPosition : '';
@@ -209,13 +210,13 @@ function sanitizeCharacters(list) {
 function sanitizeWorldInfo(list) {
   if (!Array.isArray(list)) return [];
   const items = [];
-  for (const raw of list.slice(0, 60)) {
+  for (const raw of list) {
     if (!raw || typeof raw !== 'object') continue;
-    const title = str(raw.title, 100);
-    const content = str(raw.content, 3000);
+    const title = str(raw.title);
+    const content = str(raw.content);
     if (!title && !content) continue;
-    const rawKeywords = Array.isArray(raw.keywords) ? raw.keywords.join(',') : str(raw.keywords, 400);
-    const keywords = [...new Set(rawKeywords.split(/[,\n]+/).map((k) => k.trim()).filter(Boolean))].slice(0, 20);
+    const rawKeywords = Array.isArray(raw.keywords) ? raw.keywords.join(',') : str(raw.keywords);
+    const keywords = [...new Set(rawKeywords.split(/[,\n]+/).map((k) => k.trim()).filter(Boolean))];
     items.push({ title: title || '설정', keywords, content, always: Boolean(raw.always) });
   }
   return items;
@@ -228,18 +229,18 @@ async function createWork(root, input) {
     throw new InputError('목표 회차는 1화에서 1,000화 사이의 정수로 입력해 주세요.');
   }
   if (!genres.includes(input.genre) || !endings.includes(input.ending)) throw new InputError('장르와 결말을 선택해 주세요.');
-  const tags = str(input.tags, 250).split(/[#,\n]+/).map((tag) => tag.trim()).filter(Boolean);
+  const tags = str(input.tags).split(/[#,\n]+/).map((tag) => tag.trim()).filter(Boolean);
   const work = {
-    id: randomUUID(), requestedTitle: str(input.title, 100), requestedAuthor: str(input.author, 40),
-    premise: str(input.premise, 10000, true),
-    authorPersona: str(input.authorPersona, 1500),
+    id: randomUUID(), requestedTitle: str(input.title), requestedAuthor: str(input.author),
+    premise: str(input.premise, Infinity, true),
+    authorPersona: str(input.authorPersona),
     authorChattiness: Number.isFinite(Number(input.authorChattiness)) ? Math.min(100, Math.max(0, Math.round(Number(input.authorChattiness)))) : 50,
-    writingStyle: str(input.writingStyle, 1500),
+    writingStyle: str(input.writingStyle),
     ...(['number', 'title'].includes(input.chapterTitleStyle) ? { chapterTitleStyle: input.chapterTitleStyle } : {}),
-    worldview: str(input.worldview, 8000),
+    worldview: str(input.worldview),
     characters: sanitizeCharacters(input.characters),
     worldInfo: sanitizeWorldInfo(input.worldInfo),
-    protagonist: str(input.protagonist, 3000), supportingCast: str(input.supportingCast, 6000),
+    protagonist: str(input.protagonist), supportingCast: str(input.supportingCast),
     total, genre: input.genre, adult: Boolean(input.adult), ending: input.ending,
     schedule: sanitizeSchedule(input.schedule),
     tags: [...new Set(tags)].slice(0, 12), created: now(),
@@ -573,10 +574,10 @@ async function workRoute(request, response, settings, id, action) {
       const current = await readWork(dir);
       const updated = {
         ...current,
-        ...(typeof input.authorPersona === 'string' ? { authorPersona: str(input.authorPersona, 1500) } : {}),
+        ...(typeof input.authorPersona === 'string' ? { authorPersona: str(input.authorPersona) } : {}),
         ...(input.authorChattiness !== undefined ? { authorChattiness: Math.min(100, Math.max(0, Math.round(Number(input.authorChattiness) || 0))) } : {}),
-        ...(typeof input.writingStyle === 'string' ? { writingStyle: str(input.writingStyle, 1500) } : {}),
-        worldview: str(input.worldview, 8000),
+        ...(typeof input.writingStyle === 'string' ? { writingStyle: str(input.writingStyle) } : {}),
+        worldview: str(input.worldview),
         characters: sanitizeCharacters(input.characters),
         worldInfo: sanitizeWorldInfo(input.worldInfo),
         ...(input.schedule ? { schedule: sanitizeSchedule(input.schedule, current.schedule) } : {}),
@@ -909,28 +910,28 @@ const server = http.createServer(async (request, response) => {
       const rawChar = input.character && typeof input.character === 'object' ? input.character : {};
       const character = {
         role: characterRoles.includes(rawChar.role) ? rawChar.role : '주인공',
-        name: str(rawChar.name, 60),
+        name: str(rawChar.name),
         blPosition: blPositions.includes(rawChar.blPosition) ? rawChar.blPosition : '',
-        profile: str(rawChar.profile, 6000),
-        relation: str(rawChar.relation, 1500),
+        profile: str(rawChar.profile),
+        relation: str(rawChar.relation),
       };
       const otherCharacters = Array.isArray(input.otherCharacters)
-        ? input.otherCharacters.slice(0, 20).map((c) => ({
+        ? input.otherCharacters.map((c) => ({
           role: characterRoles.includes(c?.role) ? c.role : '주요 인물',
-          name: str(c?.name, 60),
-          profile: str(c?.profile, 600),
-          relation: str(c?.relation, 300),
+          name: str(c?.name),
+          profile: str(c?.profile),
+          relation: str(c?.relation),
         })).filter((c) => c.name || c.profile)
         : [];
       const workContext = {
-        title: str(input.title, 100),
+        title: str(input.title),
         genre: genres.includes(input.genre) ? input.genre : '',
         adult: Boolean(input.adult),
-        premise: str(input.premise, 10000),
-        worldview: str(input.worldview, 8000),
-        writingStyle: str(input.writingStyle, 1500),
+        premise: str(input.premise),
+        worldview: str(input.worldview),
+        writingStyle: str(input.writingStyle),
       };
-      const instruction = str(input.instruction, 1500);
+      const instruction = str(input.instruction);
       const signal = requestAbortSignal(request, response);
       const ask = await connect(settings, signal);
       return json(response, await generateCharacterProfile({ workContext, character, otherCharacters, instruction, ask }));

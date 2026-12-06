@@ -177,6 +177,18 @@ test('a series finishes exactly at its custom target and readers receive publish
   assert.equal((await get(`/works/${autoWork.id}/plan`)).autoTotal, true);
   await post('/works', { ...draft, total: 0 }, 400);
   await post('/works', { ...draft, total: 2.5 }, 400);
+  const longText = '가'.repeat(15000);
+  const longWork = await post('/works', {
+    ...draft, total: null, title: '긴'.repeat(200), author: '작'.repeat(100),
+    premise: '줄'.repeat(25000), authorPersona: longText, writingStyle: longText, worldview: longText,
+    characters: [{ role: '주인공', name: '이'.repeat(120), profile: longText, relation: longText }],
+    worldInfo: [{ title: '설'.repeat(200), keywords: '키워드'.repeat(200), content: longText, always: true }],
+  }, 201);
+  const longPlan = await get(`/works/${longWork.id}/plan`);
+  assert.equal(longPlan.premise.length, 25000);
+  assert.equal(longPlan.worldview.length, 15000);
+  assert.equal(longPlan.characters[0].profile.length, 15000);
+  assert.equal(longPlan.worldInfo[0].content.length, 15000);
   const protagonist = '윤하. 별빛 지도의 주인.';
   const supportingCast = '하린. 윤하의 라이벌.\n도윤. 잃어버린 도시를 아는 친구.';
   const { id } = await post('/works', { ...draft, total: 2, protagonist, supportingCast, chapterTitleStyle: 'number' }, 201);

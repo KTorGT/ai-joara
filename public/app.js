@@ -454,10 +454,10 @@ function authorDialog(existing = null) {
   const chattiness = existing?.chattiness ?? 50;
   openDialog(existing ? '작가 수정' : '새 작가 만들기', `<form class="stack-form" data-form="author">
     ${existing ? `<input type="hidden" name="id" value="${escape(existing.id)}">` : ''}
-    ${input('필명', 'name', `required maxlength="40" value="${escape(existing?.name || '')}" placeholder="예: 은결"`)}
-    ${textArea('작가 성격 · 작가의 말 말투 (선택)', 'persona', `maxlength="1500" rows="3" placeholder="예: 텐션 높고 주접 많음, 작가의 말에 ㅋㅋㅋ 자주 씀"`)}
+    ${input('필명', 'name', `required value="${escape(existing?.name || '')}" placeholder="예: 은결"`)}
+    ${textArea('작가 성격 · 작가의 말 말투 (선택)', 'persona', `rows="3" placeholder="예: 텐션 높고 주접 많음, 작가의 말에 ㅋㅋㅋ 자주 씀"`)}
     <label class="range-field"><span>작가 수다스러움 <strong data-chattiness-label>${chattinessLabel(chattiness)}</strong></span><input type="range" name="chattiness" min="0" max="100" step="5" value="${escape(String(chattiness))}"></label>
-    ${textArea('소설 문체 (선택)', 'writingStyle', `maxlength="1500" rows="3" placeholder="예: 감각적이고 서정적인 3인칭, 대사 호흡이 짧고 찰짐"`)}
+    ${textArea('소설 문체 (선택)', 'writingStyle', `rows="3" placeholder="예: 감각적이고 서정적인 3인칭, 대사 호흡이 짧고 찰짐"`)}
     <label>챕터 제목 스타일<select name="chapterTitleStyle">
       <option value="" ${!existing?.chapterTitleStyle ? 'selected' : ''}>AI가 알아서</option>
       <option value="title" ${existing?.chapterTitleStyle === 'title' ? 'selected' : ''}>문장 · 소제목으로 쓰기</option>
@@ -796,13 +796,13 @@ function characterCardHtml(entry = {}, index = 0, isBL = false) {
     <div class="editor-card-head">
       <div class="editor-card-row ${isBL ? 'has-bl' : ''}">
         <label class="inline-field">역할<select data-field="role">${rolesList.map((r) => `<option value="${escape(r)}" ${r === role ? 'selected' : ''}>${escape(r)}</option>`).join('')}</select></label>
-        <label class="inline-field">이름<input data-field="name" maxlength="60" value="${escape(entry.name || '')}" placeholder="예: 시리우스 블랙"></label>
+        <label class="inline-field">이름<input data-field="name" value="${escape(entry.name || '')}" placeholder="예: 시리우스 블랙"></label>
         <label class="inline-field" data-bl-field ${isBL ? '' : 'hidden'}>BL 포지션<select data-field="blPosition">${blList.map((p) => `<option value="${escape(p)}" ${p === pos ? 'selected' : ''}>${p ? escape(p) : 'AI가 결정'}</option>`).join('')}</select></label>
       </div>
       <button type="button" class="icon-button card-remove" data-action="remove-card" aria-label="인물 삭제" title="인물 삭제">${icon('close')}</button>
     </div>
-    <label>성격 · 외모 · 배경<textarea data-field="profile" maxlength="6000" rows="4" placeholder="외모, 성격, 말투, 배경 설정을 적어 주세요.">${escape(entry.profile || '')}</textarea></label>
-    <label>관계 (선택)<input data-field="relation" maxlength="1500" value="${escape(entry.relation || '')}" placeholder="예: 다른 주인공과 혐관, 서로 못 잡아먹어 안달이지만 속으로는 신경 씀"></label>
+    <label>성격 · 외모 · 배경<textarea data-field="profile" rows="4" placeholder="외모, 성격, 말투, 배경 설정을 적어 주세요.">${escape(entry.profile || '')}</textarea></label>
+    <label>관계 (선택)<input data-field="relation" value="${escape(entry.relation || '')}" placeholder="예: 다른 주인공과 혐관, 서로 못 잡아먹어 안달이지만 속으로는 신경 씀"></label>
     <div class="char-ai-actions">
       <button type="button" class="outline small-btn" data-action="ai-char-generate">${icon('sparkle')}AI로 프로필 작성</button>
       <button type="button" class="outline small-btn" data-action="ai-char-revise">AI 수정 지시</button>
@@ -815,12 +815,12 @@ function worldInfoCardHtml(entry = {}) {
   return `<div class="editor-card" data-worldinfo-card>
     <div class="editor-card-head">
       <div class="editor-card-row">
-        <label class="inline-field">항목명<input data-field="title" maxlength="100" value="${escape(entry.title || '')}" placeholder="예: 블랙 가문, 마법 규칙"></label>
-        <label class="inline-field">발동 키워드 (쉼표 구분)<input data-field="keywords" maxlength="400" value="${escape(keywords)}" placeholder="예: 블랙, 그리몰드, 순수혈통"></label>
+        <label class="inline-field">항목명<input data-field="title" value="${escape(entry.title || '')}" placeholder="예: 블랙 가문, 마법 규칙"></label>
+        <label class="inline-field">발동 키워드 (쉼표 구분)<input data-field="keywords" value="${escape(keywords)}" placeholder="예: 블랙, 그리몰드, 순수혈통"></label>
       </div>
       <button type="button" class="icon-button card-remove" data-action="remove-card" aria-label="항목 삭제" title="항목 삭제">${icon('close')}</button>
     </div>
-    <label>설명<textarea data-field="content" maxlength="3000" rows="3" placeholder="이 키워드가 이번 화에 나올 때 AI 작가가 참고할 설정을 적어 주세요.">${escape(entry.content || '')}</textarea></label>
+    <label>설명<textarea data-field="content" rows="3" placeholder="이 키워드가 이번 화에 나올 때 AI 작가가 참고할 설정을 적어 주세요.">${escape(entry.content || '')}</textarea></label>
     <label class="checkbox"><input type="checkbox" data-field="always" ${entry.always ? 'checked' : ''}>항상 포함 (키워드와 관계없이 매 화 참고)</label>
   </div>`;
 }
@@ -847,7 +847,7 @@ function parseWorldInfoJson(data) {
   for (const entry of rawEntries) {
     if (!entry || typeof entry !== 'object') continue;
     if (entry.disable === true || entry.enabled === false) continue;
-    const content = String(entry.content || '').trim().slice(0, 3000);
+    const content = String(entry.content || '').trim();
     if (!content) continue;
     const keywords = [...new Set([
       ...collectKeys(entry.key),
@@ -855,8 +855,8 @@ function parseWorldInfoJson(data) {
       ...collectKeys(entry.keysecondary),
       ...collectKeys(entry.secondary_keys),
       ...collectKeys(entry.keywords),
-    ].map((k) => k.trim()).filter(Boolean))].slice(0, 20);
-    const title = String(entry.comment || entry.name || entry.title || keywords[0] || '설정').trim().slice(0, 100);
+    ].map((k) => k.trim()).filter(Boolean))];
+    const title = String(entry.comment || entry.name || entry.title || keywords[0] || '설정').trim();
     const always = Boolean(entry.constant || entry.always);
     parsed.push({ title, keywords, content, always });
   }
@@ -875,20 +875,20 @@ function createPage() {
     <form class="editor-form" data-form="create">
       <section class="editor-section">
         <div class="editor-section-head"><h3>1. 기본 정보 &amp; 보고 싶은 이야기</h3></div>
-        ${textArea('어떤 이야기를 보고 싶어요?', 'premise', 'required maxlength="10000" rows="6" placeholder="보고 싶은 줄거리, 분위기, 꼭 들어갔으면 하는 장면이나 클리셰를 자유롭게 적어 주세요."')}
+        ${textArea('어떤 이야기를 보고 싶어요?', 'premise', 'required rows="6" placeholder="보고 싶은 줄거리, 분위기, 꼭 들어갔으면 하는 장면이나 클리셰를 자유롭게 적어 주세요."')}
         ${authors.length ? `<label>담당 작가 선택 (저장된 작가에게 차기작 맡기기)<select name="authorPreset"><option value="">새 작가 생성 (직접 입력 또는 AI 결정)</option>${authors.map((a) => `<option value="${escape(a.id)}" ${preset?.id === a.id ? 'selected' : ''}>${escape(a.name)}</option>`).join('')}</select></label>` : ''}
         <div class="form-columns">
-          ${input('작품명 (선택)', 'title', 'maxlength="100" placeholder="비워두면 AI가 지어요"')}
-          ${input('작가 필명 (선택)', 'author', `maxlength="40" value="${escape(preset?.name || '')}" placeholder="비워두면 AI가 지어요"`)}
+          ${input('작품명 (선택)', 'title', 'placeholder="비워두면 AI가 지어요"')}
+          ${input('작가 필명 (선택)', 'author', `value="${escape(preset?.name || '')}" placeholder="비워두면 AI가 지어요"`)}
         </div>
         <div class="form-columns">
-          ${textArea('작가 성격 · 작가의 말 말투 (선택)', 'authorPersona', 'maxlength="1500" rows="3" placeholder="비워두면 AI가 알아서 정해요. 예: 텐션 높고 주접 많음, 작가의 말에 ㅋㅋㅋ와 ㅠㅠ 자주 씀 / 과묵하고 한 줄만 툭 남기는 시크한 성격"')}
-          ${textArea('소설 문체 (선택)', 'writingStyle', 'maxlength="1500" rows="3" placeholder="비워두면 AI가 알아서 정해요. 예: 건조하고 담백한 3인칭, 짧은 호흡과 찰진 티키타카 대사 위주 / 감각적이고 서정적인 묘사"')}
+          ${textArea('작가 성격 · 작가의 말 말투 (선택)', 'authorPersona', 'rows="3" placeholder="비워두면 AI가 알아서 정해요. 예: 텐션 높고 주접 많음, 작가의 말에 ㅋㅋㅋ와 ㅠㅠ 자주 씀 / 과묵하고 한 줄만 툭 남기는 시크한 성격"')}
+          ${textArea('소설 문체 (선택)', 'writingStyle', 'rows="3" placeholder="비워두면 AI가 알아서 정해요. 예: 건조하고 담백한 3인칭, 짧은 호흡과 찰진 티키타카 대사 위주 / 감각적이고 서정적인 묘사"')}
         </div>
         <label class="range-field"><span>작가 수다스러움 <strong data-chattiness-label>${chattinessLabel(initChat)}</strong></span><input type="range" name="authorChattiness" min="0" max="100" step="5" value="${escape(String(initChat))}"><small class="field-hint">0이면 꼭 필요할 때만 말하고, 100이면 매 화마다 소설 비하인드·독자 댓글 언급·마라탕 잡담까지 신나게 떠들어요.</small></label>
         <div class="form-columns">
           <label>장르<select name="genre">${options(session.genres)}</select></label>
-          ${input('태그 (선택 · AI가 자동 추가)', 'tags', 'maxlength="250" placeholder="쉼표로 구분 (비워두거나 몇 개만 써도 AI가 채워줘요)"')}
+          ${input('태그 (선택 · AI가 자동 추가)', 'tags', 'placeholder="쉼표로 구분 (비워두거나 몇 개만 써도 AI가 채워줘요)"')}
         </div>
         <fieldset><legend>연재관</legend><div class="choices">
           <label><input type="radio" name="adult" value="0" checked><span>무료연재 (전연령)</span></label>
@@ -903,7 +903,7 @@ function createPage() {
 
       <section class="editor-section">
         <div class="editor-section-head"><h3>2. 세계관 설정 (선택)</h3></div>
-        ${textArea('세계관 · 시대 배경 · 규칙', 'worldview', 'maxlength="8000" rows="5" placeholder="시대 배경, 학교/국가/조직, 마법·능력 체계, 분위기 등을 적어 주세요. 비워두면 AI가 이야기에 맞춰 잡아요."')}
+        ${textArea('세계관 · 시대 배경 · 규칙', 'worldview', 'rows="5" placeholder="시대 배경, 학교/국가/조직, 마법·능력 체계, 분위기 등을 적어 주세요. 비워두면 AI가 이야기에 맞춰 잡아요."')}
       </section>
 
       <section class="editor-section">
@@ -954,8 +954,8 @@ function lorePage(item, lore) {
       <section class="editor-section">
         <div class="editor-section-head"><h3>작가 성격 · 문체 · 연재 주기</h3></div>
         <div class="form-columns">
-          ${textArea('작가 성격 · 작가의 말 말투 (선택)', 'authorPersona', 'maxlength="1500" rows="3" placeholder="비워두면 AI가 정한 성격을 따릅니다."')}
-          ${textArea('소설 문체 (선택)', 'writingStyle', 'maxlength="1500" rows="3" placeholder="비워두면 AI가 정한 문체를 따릅니다."')}
+          ${textArea('작가 성격 · 작가의 말 말투 (선택)', 'authorPersona', 'rows="3" placeholder="비워두면 AI가 정한 성격을 따릅니다."')}
+          ${textArea('소설 문체 (선택)', 'writingStyle', 'rows="3" placeholder="비워두면 AI가 정한 문체를 따릅니다."')}
         </div>
         <label class="range-field"><span>작가 수다스러움 <strong data-chattiness-label>${chattinessLabel(lore?.authorChattiness ?? 50)}</strong></span><input type="range" name="authorChattiness" min="0" max="100" step="5" value="${escape(String(lore?.authorChattiness ?? 50))}"><small class="field-hint">0이면 꼭 필요할 때만, 100이면 매 화마다 비하인드·잡담·독자 댓글 언급까지 수다스럽게 씁니다.</small></label>
         ${scheduleFieldsHtml(lore?.schedule)}
@@ -963,7 +963,7 @@ function lorePage(item, lore) {
 
       <section class="editor-section">
         <div class="editor-section-head"><h3>세계관 설정</h3></div>
-        ${textArea('세계관 · 시대 배경 · 규칙', 'worldview', `maxlength="8000" rows="5" placeholder="세계관 설정을 적어 주세요."`)}
+        ${textArea('세계관 · 시대 배경 · 규칙', 'worldview', `rows="5" placeholder="세계관 설정을 적어 주세요."`)}
       </section>
 
       <section class="editor-section">
@@ -1784,7 +1784,7 @@ function characterReviseDialog(cardEl) {
   openDialog(`${charName} · AI 수정 지시`, `<form class="stack-form" data-form="ai-char-revise">
     <p class="field-hint">원하는 수정 방향을 적어 주면 지정된 캐릭터 프로필 AI가 내용을 고쳐 줍니다.</p>
     <div class="ai-preset-chips">${presets.map((p) => `<button type="button" class="tag preset-chip" data-action="fill-char-preset" data-value="${escape(p)}">${escape(p)}</button>`).join('')}</div>
-    ${textArea('수정 지시', 'instruction', 'required maxlength="1500" rows="4" placeholder="예: 성격을 좀 더 능글맞고 여유 있게 바꾸고, 주인공한테만 살짝 다정한 면을 추가해줘"')}
+    ${textArea('수정 지시', 'instruction', 'required rows="4" placeholder="예: 성격을 좀 더 능글맞고 여유 있게 바꾸고, 주인공한테만 살짝 다정한 면을 추가해줘"')}
     <div class="spoiler-warning-actions">
       <button type="button" class="outline" data-action="close">취소</button>
       ${submit('AI로 수정하기')}
