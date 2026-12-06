@@ -511,6 +511,7 @@ function detail(item) {
     <a class="outline" href="#lore/${item.id}">설정·월드인포</a>
     <button class="outline" data-action="memoria">메모리아 서고</button>
     <button class="outline" data-action="plan">스포일러 보기</button>
+    <button class="outline qna-open-btn" data-action="publish-cannovel">${item.cannovel ? '캔노벨 동기화' : '캔노벨 출품'}</button>
     <button class="outline danger-btn" data-action="delete-work">작품 삭제</button></div>
     ${item.qnaOpen ? `<p class="qna-cue">${escape(item.qnaReason)} — 지금 질문을 남길 수 있어요!</p>` : ''}
     ${item.conflict ? '<p class="job-status job-error" role="status">동기화 충돌 사본이 있어요. 작품 폴더에서 두 버전을 확인할 수 있어요.</p>' : ''}${jobStatus(item)}</section>
@@ -1255,6 +1256,162 @@ function openDialog(title, body, { wide = false } = {}) {
   if (!modal.open) modal.showModal();
 }
 
+async function compressCoverForPublish(coverUrl) {
+  if (!coverUrl) return '';
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const maxDim = 960;
+        let { naturalWidth: w, naturalHeight: h } = img;
+        if (!w || !h) return resolve('');
+        if (w > maxDim || h > maxDim) {
+          const ratio = Math.min(maxDim / w, maxDim / h);
+          w = Math.max(1, Math.round(w * ratio));
+          h = Math.max(1, Math.round(h * ratio));
+        }
+        const canvas = document.createElement('canvas');
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext('2d');
+        ctx.drawImage(img, 0, 0, w, h);
+        let dataUrl = canvas.toDataURL('image/webp', 0.85);
+        if (!dataUrl.startsWith('data:image/webp')) {
+          dataUrl = canvas.toDataURL('image/jpeg', 0.85);
+        }
+        if (dataUrl.length > 2_500_000) {
+          dataUrl = canvas.toDataURL('image/jpeg', 0.72);
+        }
+        resolve(dataUrl);
+      } catch {
+        resolve('');
+      }
+    };
+    img.onerror = () => resolve('');
+    img.src = coverUrl;
+  });
+}
+
+async function publishCanNovelDialog(item) {
+  const status = await api('/api/cannovel/status');
+  const prev = item.cannovel || {};
+  const isPublished = Boolean(prev.workId);
+  openDialog(isPublished ? '캔노벨 새 회차 동기화' : '캔노벨에 출품하기', `
+    <div class="stack-form">
+      <div class="schedule-box">
+        <div class="cn-head">
+          <strong>캔노벨 계정 연결</strong>
+          <span class="cn-badge ${status.connected ? 'ok' : 'off'}">${status.connected ? '연결됨 ✅' : '연결 안 됨'}</span>
+        </div>
+        <label>캔노벨 사이트 주소
+          <input id="cn-site-url" value="${escape(status.siteUrl)}" placeholder="http://127.0.0.1:8788">
+        </label>
+        <div class="cn-actions">
+          <button type="button" class="primary" id="cn-connect-btn">${status.connected ? '다른 계정으로 다시 연결' : '캔노벨 로그인해서 연결하기'}</button>
+          ${status.connected ? '<button type="button" class="outline danger-btn" id="cn-disconnect-btn">연결 해제</button>' : ''}
+        </div>
+        <p class="field-hint">※ 로그인 창에서 승인하면 출품 전용 토큰만 저장됩니다. 로컬 AI API 키는 절대 외부로 전송되지 않아요.</p>
+      </div>
+
+      ${status.connected ? `
+        <form id="cn-publish-form" class="stack-form">
+          <label>작품 제목
+            <input name="title" value="${escape(item.title)}" maxlength="120" required>
+          </label>
+          <label>작품 소개 (비공개 줄거리/스포일러는 포함되지 않음)
+            <textarea name="synopsis" rows="3" maxlength="2000">${escape(item.blurb || '')}</textarea>
+          </label>
+          <div class="form-columns">
+            <label>원작 봇 이름 (선택 · 샤라웃)
+              <input name="botName" value="${escape(prev.botName || '')}" maxlength="60" placeholder="예: 깡싸 OO 봇">
+            </label>
+            <label>원작 봇 링크 (선택 · kkangtong.xyz)
+              <input name="botUrl" value="${escape(prev.botUrl || '')}" maxlength="300" placeholder="https://kkangtong.xyz/posts/...">
+            </label>
+          </div>
+          <label class="checkbox"><input type="checkbox" name="includeAiComments" ${prev.includeAiComments !== false ? 'checked' : ''}> 로컬 AI 독자 댓글도 함께 올리기</label>
+          <label class="checkbox"><input type="checkbox" name="allowComments" ${prev.allowComments !== false ? 'checked' : ''}> 사람 댓글(회차별 깡N) 허용</label>
+          <label class="checkbox"><input type="checkbox" name="allowBanner" ${prev.allowBanner !== false ? 'checked' : ''}> 캔노벨 홈 상단 배너 노출 허용</label>
+          <p class="field-hint">※ 작가명은 <strong>ㅇㅇ</strong>으로 자동 익명 처리되며, 현재 작성된 <strong>총 ${item.count}화</strong>가 출품/업데이트됩니다.</p>
+          ${prev.publishedUrl ? `<p class="field-hint">기존 출품 링크: <a class="cn-link" href="${escape(prev.publishedUrl)}" target="_blank" rel="noopener noreferrer">${escape(prev.publishedUrl)}</a></p>` : ''}
+          <button type="submit" class="primary submit" ${item.count ? '' : 'disabled'}>${isPublished ? `총 ${item.count}화 동기화하기` : `익명(ㅇㅇ)으로 출품하기`}</button>
+        </form>
+      ` : ''}
+    </div>
+  `);
+
+  const errEl = modal.querySelector('.form-error');
+  const setErr = (msg) => { errEl.textContent = msg; errEl.hidden = !msg; };
+
+  modal.querySelector('#cn-connect-btn')?.addEventListener('click', async () => {
+    setErr('');
+    const siteUrl = modal.querySelector('#cn-site-url')?.value.trim();
+    try {
+      const { connectUrl } = await api('/api/cannovel/start-connect', { siteUrl });
+      const popup = window.open(connectUrl, 'cannovel_connect', 'width=480,height=660');
+      const onMessage = async (ev) => {
+        if (ev.data?.type !== 'cannovel-connected') return;
+        window.removeEventListener('message', onMessage);
+        show('캔노벨 계정이 연결되었어요!');
+        await publishCanNovelDialog(item);
+      };
+      window.addEventListener('message', onMessage);
+      const poll = setInterval(async () => {
+        if (popup && popup.closed) {
+          clearInterval(poll);
+          window.removeEventListener('message', onMessage);
+          const fresh = await api('/api/cannovel/status');
+          if (fresh.connected && modal.open) {
+            show('캔노벨 계정이 연결되었어요!');
+            await publishCanNovelDialog(item);
+          }
+        }
+      }, 700);
+    } catch (error) {
+      setErr(error.message);
+    }
+  });
+
+  modal.querySelector('#cn-disconnect-btn')?.addEventListener('click', async () => {
+    await api('/api/cannovel/config', { clearToken: true });
+    show('캔노벨 연결을 해제했어요.');
+    await publishCanNovelDialog(item);
+  });
+
+  modal.querySelector('#cn-publish-form')?.addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    setErr('');
+    const btn = ev.currentTarget.querySelector('button[type="submit"]');
+    btn.disabled = true;
+    btn.textContent = '출품 중...';
+    const fd = new FormData(ev.currentTarget);
+    try {
+      const compressedCoverDataUrl = item.cover ? await compressCoverForPublish(item.cover) : '';
+      const res = await api(`${root(item.id)}/publish-cannovel`, {
+        title: fd.get('title'),
+        synopsis: fd.get('synopsis'),
+        botName: fd.get('botName'),
+        botUrl: fd.get('botUrl'),
+        includeAiComments: fd.get('includeAiComments') === 'on',
+        allowComments: fd.get('allowComments') === 'on',
+        allowBanner: fd.get('allowBanner') === 'on',
+        ...(compressedCoverDataUrl ? { compressedCoverDataUrl } : {}),
+      });
+      await load();
+      openDialog('출품 완료!', `
+        <div class="stack-form">
+          <p><strong>${escape(fd.get('title'))}</strong> (${res.cannovel.episodeCount}화)가 캔노벨에 익명(<strong>ㅇㅇ</strong>)으로 ${res.created ? '출품' : '동기화'}되었어요!</p>
+          <a class="primary" href="${escape(res.cannovel.publishedUrl)}" target="_blank" rel="noopener noreferrer">캔노벨에서 작품 보러가기 ↗</a>
+        </div>
+      `);
+    } catch (error) {
+      setErr(error.message);
+      btn.disabled = false;
+      btn.textContent = isPublished ? `총 ${item.count}화 동기화하기` : '익명(ㅇㅇ)으로 출품하기';
+    }
+  });
+}
+
 const options = (values) => values.map((value) => `<option>${escape(value)}</option>`).join('');
 const input = (label, name, extra = '') => `<label>${label}<input name="${name}" ${extra}></label>`;
 const textArea = (label, name, extra = '') => `<label>${label}<textarea name="${name}" ${extra}></textarea></label>`;
@@ -1812,6 +1969,7 @@ document.addEventListener('click', async (event) => {
       case 'blurb': expanded = !expanded; render(); break;
       case 'memoria': await memoriaDialog(); break;
       case 'plan': spoilerWarningDialog(); break;
+      case 'publish-cannovel': if (work) await publishCanNovelDialog(work); break;
       case 'plan-confirm': await planDialog(); break;
       case 'plan-edit': planEditDialog(cachedPlanData); break;
       case 'delete-work': if (work) deleteWorkDialog(work); break;

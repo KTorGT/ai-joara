@@ -16,6 +16,9 @@ const port = Number(process.env.JOARA_PORT || 8765);
 const localhost = '127.0.0.1';
 const staticDir = fileURLToPath(new URL('./public/', import.meta.url));
 const settingsFile = deviceFile('settings.json');
+const cannovelFile = deviceFile('cannovel.json');
+const cannovelStates = new Map();
+const DEFAULT_CANNOVEL_URL = process.env.CANNOVEL_URL || 'http://127.0.0.1:8788';
 const token = randomBytes(32).toString('hex');
 const jobs = new Map();
 const mutations = new Map();
@@ -92,6 +95,24 @@ async function getSettings() {
   return { ...defaults, ...saved, roles: { ...defaults.roles, ...saved.roles } };
 }
 
+async function getCanNovelConfig() {
+  const saved = await readJson(cannovelFile, {});
+  const siteUrl = typeof saved?.siteUrl === 'string' && saved.siteUrl.trim() ? saved.siteUrl.trim() : DEFAULT_CANNOVEL_URL;
+  const publishToken = typeof saved?.publishToken === 'string' ? saved.publishToken.trim() : '';
+  return { siteUrl, publishToken };
+}
+
+function normalizeSiteUrl(value) {
+  let parsed;
+  try { parsed = new URL(String(value || '').trim()); }
+  catch { throw new InputError('올바른 캔노벨 사이트 주소를 입력해 주세요.'); }
+  const loopback = ['localhost', '127.0.0.1', '[::1]'].includes(parsed.hostname);
+  if (parsed.protocol !== 'https:' && !(loopback && parsed.protocol === 'http:')) {
+    throw new InputError('HTTPS 주소 또는 로컬 테스트 주소(http://127.0.0.1:8788)를 입력해 주세요.');
+  }
+  return parsed.origin;
+}
+
 function str(value, limit, required = false) {
   const text = typeof value === 'string' ? value.trim() : '';
   if ((required && !text) || text.length > limit) throw new InputError(`입력 내용은 ${required ? '1~' : '최대 '}${limit}자로 작성해 주세요.`);
@@ -156,6 +177,7 @@ async function summary(dir, work, episodes = null) {
     liked: prefs.liked || {}, bookmarks: prefs.bookmarks || {}, ...qna,
     schedule: work.schedule || { mode: 'manual', hours: 6, time: '22:00', maxPerDay: 2, nextAt: null },
     audience: simulateAudience(work.id, available), job: jobs.get(dir) || null, hasPlan: Boolean(plan.story),
+    cannovel: work.cannovel || null,
   };
 }
 
@@ -240,7 +262,11 @@ async function workRoute(request, response, settings, id, action) {
   const get = request.method === 'GET';
   const episodeRoute = action.match(/^episodes\/(\d{1,4})(?:\/(comments|readers|read|like|bookmark|edit|ai-edit|resync))?$/);
   if (get && !action) {
-    const [episodes, plan] = await Promise.all([readEpisodes(dir), readJson(path.join(dir, 'plan.json'), {})]);
+    const [episodes, plan, prefs] = await Promise.all([
+      readEpisodes(dir),
+      readJson(path.join(dir, 'plan.json'), {}),
+      readJson(path.join(dir, 'reading.json'), {}),
+    ]);
     const [conflictEntries, commentCounts] = await Promise.all([
       Promise.all(['', 'episodes', 'comments', 'questions'].map((part) => names(path.join(dir, part)))),
       Promise.all(episodes.map(async ({ number }) => {
@@ -343,6 +369,190 @@ async function workRoute(request, response, settings, id, action) {
       await writeJson(planPath, updatedPlan);
       return json(response, { saved: true, plan: updatedPlan });
     });
+  }
+  if (!get && action === 'publish-cannovel') {
+    const input = await requestJson(request);
+    const config = await getCanNovelConfig();
+    if (!config.publishToken) {
+      throw new InputError('먼저 캔노벨 계정을 연결해 주세요.', 401);
+    }
+    const [episodes, plan, prefs] = await Promise.all([
+      readEpisodes(dir),
+      readJson(path.join(dir, 'plan.json'), {}),
+      readJson(path.join(dir, 'reading.json'), {}),
+    ]);
+    if (!episodes.length) {
+      throw new InputError('아직 작성된 회차가 없어요. 최소 1화 이상 생성한 뒤 출품해 주세요.');
+    }
+    let coverDataUrl = '';
+    if (typeof input.compressedCoverDataUrl === 'string'
+      && /^data:image\/(webp|jpeg|jpg|png);base64,[A-Za-z0-9+/=]+$/.test(input.compressedCoverDataUrl)
+      && input.compressedCoverDataUrl.length <= 3_800_000) {
+      coverDataUrl = input.compressedCoverDataUrl;
+    } else if (work.cover?.file && /^[\da-f-]{36}\.(png|jpe?g|webp)$/i.test(work.cover.file)) {
+      try {
+        const buf = await readFile(path.join(dir, 'covers', work.cover.file));
+        const [, mime] = coverType(buf);
+        if (buf.length > 2_800_000) {
+          throw new InputError('표지 이미지가 2.8MB를 초과해 출품할 수 없어요. 서재 화면을 새로고침(Ctrl+F5)한 뒤 다시 출품하면 자동으로 압축됩니다.');
+        }
+        coverDataUrl = `data:${mime};base64,${buf.toString('base64')}`;
+      } catch (err) {
+        if (err instanceof InputError) throw err;
+        console.warn('[CanNovel Publish] 표지 읽기 실패:', err?.message || err);
+      }
+    }
+    const includeAiComments = input.includeAiComments !== false;
+    const allowComments = input.allowComments !== false;
+    const allowBanner = input.allowBanner !== false;
+    const botName = str(input.botName || '', 60);
+    const botUrl = str(input.botUrl || '', 300);
+    const synopsis = str(input.synopsis ?? plan?.story?.blurb ?? '', 2000);
+    const title = str(input.title || work.requestedTitle || plan?.story?.title || '제목 없는 작품', 120, true);
+    const mergedTags = [...new Set([...(work.tags || []), ...(plan?.story?.tags || [])])].slice(0, 12);
+
+    const payloadEpisodes = await Promise.all(episodes.map(async (ep) => {
+      let aiComments = [];
+      if (includeAiComments) {
+        const list = await records(path.join(dir, 'comments', String(ep.number)));
+        list.sort((a, b) => String(a.date || '').localeCompare(String(b.date || '')));
+        aiComments = list
+          .filter((c) => c && c.by !== 'user' && typeof c.text === 'string' && c.text.trim())
+          .slice(0, 60)
+          .map((c) => ({ reader: String(c.from || 'AI 독자').slice(0, 40), text: c.text.slice(0, 800), date: c.date || '' }));
+      }
+      return {
+        number: ep.number,
+        title: ep.title || `${ep.number}화`,
+        body: ep.body || '',
+        note: ep.note || '',
+        adult: Boolean(work.adult || ep.mature),
+        date: ep.date || '',
+        aiComments,
+      };
+    }));
+
+    const latestNum = episodes.at(-1)?.number || 0;
+    const chapterStyle = plan?.story?.chapterTitleStyle
+      || (work.id.charCodeAt(0) % 5 < 3 ? 'title' : 'number');
+    const publishedChapters = Array.isArray(plan?.chapters)
+      ? plan.chapters
+        .filter((ch) => Number(ch.start) <= latestNum)
+        .map((ch, idx) => ({
+          start: Number(ch.start),
+          end: Number(ch.end),
+          label: chapterStyle === 'title' ? String(ch.title || `챕터 ${idx + 1}`).slice(0, 120) : String(idx + 1),
+        }))
+      : [];
+
+    const audience = simulateAudience(work.id, episodes);
+    const aiViews = Object.keys(prefs.views || {}).length + Number(audience?.views || 0);
+    const aiBookmarks = Number(Boolean(prefs.favorite)) + Number(audience?.favorites || 0);
+    const aiLikes = Object.keys(prefs.liked || {}).length + Number(audience?.likes || 0);
+
+    const baseMeta = {
+      localWorkId: work.id,
+      title,
+      genre: work.genre,
+      synopsis,
+      tags: mergedTags,
+      chapters: publishedChapters,
+      adult: Boolean(work.adult),
+      completed: Boolean(episodes.at(-1)?.finale),
+      botName,
+      botUrl,
+      includeAiComments,
+      allowComments,
+      allowBanner,
+      aiViews,
+      aiBookmarks,
+      aiLikes,
+    };
+
+    const sendBatch = async (batchBody) => {
+      let res;
+      try {
+        res = await fetch(`${config.siteUrl}/api/publish/work`, {
+          method: 'POST',
+          signal: AbortSignal.timeout(30_000),
+          headers: {
+            Authorization: `Bearer ${config.publishToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify(batchBody),
+        });
+      } catch {
+        throw new InputError(`캔노벨 서버(${config.siteUrl})에 연결하지 못했어요. 서버가 켜져 있는지 확인해 주세요.`, 502);
+      }
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        if (res.status === 401) {
+          throw new InputError('캔노벨 연결이 만료되었어요. 다시 로그인해서 연결해 주세요.', 401);
+        }
+        throw new InputError(data.error || `출품에 실패했어요 (${res.status}).`, res.status);
+      }
+      return data;
+    };
+
+    // Split into <= 3.2MB chunks so Vercel's 4.5MB serverless limit is never hit.
+    const MAX_CHUNK_BYTES = 3_200_000;
+    const batches = [];
+    if (coverDataUrl && Buffer.byteLength(coverDataUrl, 'utf8') > 1_500_000) {
+      // Send large cover first with metadata only, then stream episode batches without re-sending cover.
+      batches.push({ ...baseMeta, coverDataUrl, episodes: [] });
+    }
+    let currentEps = [];
+    let currentBytes = Buffer.byteLength(JSON.stringify(baseMeta), 'utf8')
+      + (batches.length === 0 ? Buffer.byteLength(coverDataUrl, 'utf8') : 0);
+    for (const ep of payloadEpisodes) {
+      const epBytes = Buffer.byteLength(JSON.stringify(ep), 'utf8') + 2;
+      if (currentEps.length > 0 && currentBytes + epBytes > MAX_CHUNK_BYTES) {
+        batches.push({
+          ...baseMeta,
+          ...(batches.length === 0 ? { coverDataUrl } : {}),
+          episodes: currentEps,
+        });
+        currentEps = [ep];
+        currentBytes = Buffer.byteLength(JSON.stringify(baseMeta), 'utf8') + epBytes;
+      } else {
+        currentEps.push(ep);
+        currentBytes += epBytes;
+      }
+    }
+    if (currentEps.length > 0 || batches.length === 0) {
+      batches.push({
+        ...baseMeta,
+        ...(batches.length === 0 ? { coverDataUrl } : {}),
+        episodes: currentEps,
+      });
+    }
+
+    let result = null;
+    let wasCreated = false;
+    for (let i = 0; i < batches.length; i += 1) {
+      const batchRes = await sendBatch(batches[i]);
+      if (i === 0) wasCreated = Boolean(batchRes.created);
+      result = batchRes;
+    }
+    result = { ...result, created: wasCreated };
+    const publishedUrl = `${config.siteUrl}${result.workUrl || `/#/work/${result.workId}`}`;
+    const cannovelMeta = {
+      workId: result.workId,
+      siteUrl: config.siteUrl,
+      publishedUrl,
+      botName,
+      botUrl,
+      includeAiComments,
+      allowComments,
+      allowBanner,
+      episodeCount: payloadEpisodes.length,
+      lastPublishedAt: now(),
+    };
+    await serialize(dir, async () => {
+      const latest = await readWork(dir);
+      if (latest) await writeJson(path.join(dir, 'work.json'), { ...latest, cannovel: cannovelMeta });
+    });
+    return json(response, { ok: true, created: Boolean(result.created), cannovel: cannovelMeta });
   }
   if (!get && action === 'delete') {
     if (jobs.get(dir)?.running) throw new InputError('현재 이 작품의 AI 작업이 진행 중이에요. 완료된 후 삭제해 주세요.', 409);
@@ -608,6 +818,59 @@ const server = http.createServer(async (request, response) => {
       response.writeHead(200, { 'content-type': type });
       return response.end(data);
     }
+    if (method === 'GET' && url.pathname === '/cannovel/callback') {
+      const returnedToken = (url.searchParams.get('token') || '').trim();
+      const stateKey = (url.searchParams.get('state') || '').trim();
+      const pending = cannovelStates.get(stateKey);
+      cannovelStates.delete(stateKey);
+      if (!returnedToken || !pending || pending.expiresAt < Date.now()) {
+        response.writeHead(400, { 'content-type': 'text/html; charset=utf-8' });
+        return response.end('<!doctype html><meta charset="utf-8"><body style="font-family:sans-serif;padding:32px;text-align:center"><h2>연결 요청이 만료되었어요</h2><p>로컬 서재로 돌아가서 다시 시도해 주세요.</p></body>');
+      }
+      await serialize(cannovelFile, async () => {
+        await writeJson(cannovelFile, { siteUrl: pending.siteUrl, publishToken: returnedToken, connectedAt: now() });
+      });
+      response.setHeader('content-security-policy', "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; object-src 'none'; frame-ancestors 'none'");
+      response.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      return response.end(`<!doctype html><meta charset="utf-8"><body style="font-family:sans-serif;padding:36px;text-align:center">
+        <h2>캔노벨 연결 완료!</h2>
+        <p>이제 이 창을 닫고 로컬 서재에서 작품을 출품할 수 있어요.</p>
+        <button onclick="window.close()" style="padding:10px 18px;border-radius:8px;border:0;background:#161616;color:#fff;cursor:pointer">창 닫기</button>
+        <script>try{if(window.opener)window.opener.postMessage({type:'cannovel-connected'},'*');}catch{}setTimeout(()=>window.close(),1200);</script>
+      </body>`);
+    }
+    if (method === 'GET' && url.pathname === '/api/cannovel/status') {
+      const config = await getCanNovelConfig();
+      return json(response, { siteUrl: config.siteUrl, connected: Boolean(config.publishToken) });
+    }
+    if (method === 'POST' && url.pathname === '/api/cannovel/config') {
+      const input = await requestJson(request);
+      return await serialize(cannovelFile, async () => {
+        const prev = await getCanNovelConfig();
+        const siteUrl = input.siteUrl ? normalizeSiteUrl(input.siteUrl) : prev.siteUrl;
+        const originChanged = siteUrl !== prev.siteUrl;
+        const publishToken = (input.clearToken || originChanged)
+          ? (typeof input.publishToken === 'string' && !input.clearToken ? input.publishToken.trim() : '')
+          : (typeof input.publishToken === 'string' ? input.publishToken.trim() : prev.publishToken);
+        await writeJson(cannovelFile, { siteUrl, publishToken, updatedAt: now() });
+        return json(response, { siteUrl, connected: Boolean(publishToken) });
+      });
+    }
+    if (method === 'POST' && url.pathname === '/api/cannovel/start-connect') {
+      const input = await requestJson(request);
+      const prev = await getCanNovelConfig();
+      const siteUrl = input.siteUrl ? normalizeSiteUrl(input.siteUrl) : prev.siteUrl;
+      const originChanged = siteUrl !== prev.siteUrl;
+      await serialize(cannovelFile, async () => {
+        // Clear old token if switching to a different CanNovel server origin
+        await writeJson(cannovelFile, { siteUrl, publishToken: originChanged ? '' : prev.publishToken, updatedAt: now() });
+      });
+      const stateKey = randomBytes(16).toString('hex');
+      cannovelStates.set(stateKey, { siteUrl, expiresAt: Date.now() + 10 * 60_000 });
+      const redirect = `http://${localhost}:${actualPort}/cannovel/callback`;
+      const connectUrl = `${siteUrl}/auth/local-connect?redirect=${encodeURIComponent(redirect)}&state=${encodeURIComponent(stateKey)}&label=${encodeURIComponent('조아라 로컬 서재')}`;
+      return json(response, { connectUrl, siteUrl });
+    }
     if (method === 'GET' && url.pathname === '/api/session') {
       return json(response, { token, genres, endings, characterRoles, blPositions, rankingPeriods, todayBestMinEpisodes: TODAY_BEST_MIN_EPISODES, memoriaCredits: MEMORIA_CREDITS });
     }
@@ -743,7 +1006,11 @@ async function tickAutoPublish() {
       if (Date.parse(sched.nextAt) > nowMs) continue;
       const autoToday = sched.lastAutoDate === todayKey ? (sched.autoToday || 0) : 0;
       if (autoToday >= (sched.maxPerDay || 2)) continue;
-      const [episodes, plan] = await Promise.all([readEpisodes(dir), readJson(path.join(dir, 'plan.json'), {})]);
+      const [episodes, plan, prefs] = await Promise.all([
+      readEpisodes(dir),
+      readJson(path.join(dir, 'plan.json'), {}),
+      readJson(path.join(dir, 'reading.json'), {}),
+    ]);
       const targetTotal = work.total || plan?.story?.total || null;
       if (targetTotal && episodes.length >= targetTotal) continue;
 
