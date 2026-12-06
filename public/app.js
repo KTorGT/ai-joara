@@ -1304,7 +1304,7 @@ async function publishCanNovelDialog(item) {
           <span class="cn-badge ${status.connected ? 'ok' : 'off'}">${status.connected ? '연결됨 ✅' : '연결 안 됨'}</span>
         </div>
         <label>캔노벨 사이트 주소
-          <input id="cn-site-url" value="${escape(status.siteUrl)}" placeholder="http://127.0.0.1:8788">
+          <input id="cn-site-url" value="${escape(status.siteUrl)}" placeholder="https://cannovel.vercel.app">
         </label>
         <div class="cn-actions">
           <button type="button" class="primary" id="cn-connect-btn">${status.connected ? '다른 계정으로 다시 연결' : '캔노벨 로그인해서 연결하기'}</button>

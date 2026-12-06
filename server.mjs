@@ -18,7 +18,7 @@ const staticDir = fileURLToPath(new URL('./public/', import.meta.url));
 const settingsFile = deviceFile('settings.json');
 const cannovelFile = deviceFile('cannovel.json');
 const cannovelStates = new Map();
-const DEFAULT_CANNOVEL_URL = process.env.CANNOVEL_URL || 'http://127.0.0.1:8788';
+const DEFAULT_CANNOVEL_URL = process.env.CANNOVEL_URL || 'https://cannovel.vercel.app';
 const token = randomBytes(32).toString('hex');
 const jobs = new Map();
 const mutations = new Map();
@@ -108,7 +108,7 @@ function normalizeSiteUrl(value) {
   catch { throw new InputError('올바른 캔노벨 사이트 주소를 입력해 주세요.'); }
   const loopback = ['localhost', '127.0.0.1', '[::1]'].includes(parsed.hostname);
   if (parsed.protocol !== 'https:' && !(loopback && parsed.protocol === 'http:')) {
-    throw new InputError('HTTPS 주소 또는 로컬 테스트 주소(http://127.0.0.1:8788)를 입력해 주세요.');
+    throw new InputError('HTTPS 주소(예: https://cannovel.vercel.app) 또는 로컬 테스트 주소를 입력해 주세요.');
   }
   return parsed.origin;
 }
