@@ -1563,6 +1563,7 @@ async function publishCanNovelDialog(item) {
           <label class="checkbox"><input type="checkbox" name="includeAiComments" ${prev.includeAiComments !== false ? 'checked' : ''}> 로컬 AI 독자 댓글도 함께 올리기</label>
           <label class="checkbox"><input type="checkbox" name="allowComments" ${prev.allowComments !== false ? 'checked' : ''}> 사람 댓글(회차별 깡N) 허용</label>
           <label class="checkbox"><input type="checkbox" name="allowBanner" ${prev.allowBanner !== false ? 'checked' : ''}> 캔노벨 홈 상단 배너 노출 허용</label>
+          <label class="checkbox"><input type="checkbox" name="isChatLog" ${(prev.isChatLog !== undefined ? prev.isChatLog : Boolean(item.chatQueue?.active || item.hasChatEpisodes)) ? 'checked' : ''}> 캔노벨에 "채팅로그" 배지 표시</label>
           <p class="field-hint">※ 작가명은 <strong>ㅇㅇ</strong>으로 자동 익명 처리되며, 현재 작성된 <strong>총 ${item.count}화</strong>가 출품/업데이트됩니다.</p>
           ${prev.publishedUrl ? `<p class="field-hint">기존 출품 링크: <a class="cn-link" href="${escape(prev.publishedUrl)}" target="_blank" rel="noopener noreferrer">${escape(prev.publishedUrl)}</a></p>` : ''}
           <button type="submit" class="primary submit" ${item.count ? '' : 'disabled'}>${isPublished ? `총 ${item.count}화 동기화하기` : `익명(ㅇㅇ)으로 출품하기`}</button>
@@ -1626,6 +1627,7 @@ async function publishCanNovelDialog(item) {
         includeAiComments: fd.get('includeAiComments') === 'on',
         allowComments: fd.get('allowComments') === 'on',
         allowBanner: fd.get('allowBanner') === 'on',
+        isChatLog: fd.get('isChatLog') === 'on',
         ...(compressedCoverDataUrl ? { compressedCoverDataUrl } : {}),
       });
       await load();

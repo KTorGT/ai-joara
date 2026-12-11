@@ -210,6 +210,7 @@ async function summary(dir, work, episodes = null) {
     manualMode: Boolean(work.manualMode),
     audience: simulateAudience(work.id, available), job: jobs.get(dir) || null, hasPlan: Boolean(plan.story),
     chatQueue: chatQueueSummary(queue),
+    hasChatEpisodes: available.some((ep) => Boolean(ep.sourceChat)),
     cannovel: work.cannovel || null,
   };
 }
@@ -443,6 +444,7 @@ async function workRoute(request, response, settings, id, action) {
     const includeAiComments = input.includeAiComments !== false;
     const allowComments = input.allowComments !== false;
     const allowBanner = input.allowBanner !== false;
+    const isChatLog = Boolean(input.isChatLog);
     const botName = str(input.botName || '', 60);
     const botUrl = str(input.botUrl || '', 300);
     const synopsis = str(input.synopsis ?? work.blurb ?? plan?.story?.blurb ?? '', 2000);
@@ -502,6 +504,7 @@ async function workRoute(request, response, settings, id, action) {
       includeAiComments,
       allowComments,
       allowBanner,
+      isChatLog,
       aiViews,
       aiBookmarks,
       aiLikes,
@@ -583,6 +586,7 @@ async function workRoute(request, response, settings, id, action) {
       includeAiComments,
       allowComments,
       allowBanner,
+      isChatLog,
       episodeCount: payloadEpisodes.length,
       lastPublishedAt: now(),
     };
