@@ -8,7 +8,8 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { pickReaders, readerQuota, simulateAudience, TODAY_BEST_MIN_EPISODES } from '../lib/audience.mjs';
-import { generateEpisode, selectPreviousEpisodesForWriter, selectWorldInfo } from '../lib/generation.mjs';
+import { connect, generateEpisode, generateEpisodesFromChat, generateNextChatEpisode, parseObject, parseTagged, roles, selectPreviousEpisodesForWriter, selectWorldInfo, TAG_SCHEMAS } from '../lib/generation.mjs';
+import { parseChatLog, sliceAndChunkChat, takeChatWindow } from '../lib/chat-import.mjs';
 import { emptyMemoria, mergeMemoria, shouldRunMemoria } from '../lib/memoria.mjs';
 
 const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9Z1mgAAAAASUVORK5CYII=';
@@ -560,4 +561,230 @@ test('Memoria records episode facts and injects relevant memory packet into late
   assert.equal(ep2Done.number, 2);
   const regeneratedPlan = JSON.parse(await readFile(planFile, 'utf8'));
   assert.deepEqual(regeneratedPlan.outlines['1'].map((e) => e.synopsis), ['1화 수정됨', '새 2화', '새 3화']);
+});
+
+test('tag parser handles Korean dialogue quotes, thinking blocks, lists, and resilient JSON fallback', async (t) => {
+  // 1. Writer episode with <think> block, raw double quotes, newlines, <answer>, and <mature>
+  const writerRaw = `<think>여기서 {대괄호}와 "따옴표"를 고민함</think>
+<title>비 오는 밤의 약속</title>
+<body>
+"너, 진짜 갈 거야?"
+
+그녀가 우산을 내려놓으며 물었다. "응, 돌아올게."
+<상태창: 호감도 +10>
+</body>
+<summary>두 사람이 비 오는 밤에 다시 만날 약속을 했다.</summary>
+<continuity>주인공은 북쪽 탑으로 떠났다.</continuity>
+<note>오늘도 읽어 주셔서 감사해요!</note>
+<mature>false</mature>
+<answer id="q1">다음 화에서 바로 나옵니다!</answer>`;
+  const parsedWriter = parseTagged(writerRaw, TAG_SCHEMAS.writerEpisode);
+  assert.equal(parsedWriter.title, '비 오는 밤의 약속');
+  assert.match(parsedWriter.body, /"너, 진짜 갈 거야\?"/);
+  assert.match(parsedWriter.body, /<상태창: 호감도 \+10>/);
+  assert.equal(parsedWriter.mature, false);
+  assert.deepEqual(parsedWriter.answers, [{ id: 'q1', answer: '다음 화에서 바로 나옵니다!' }]);
+
+  // 2. Reader tags with quoted dialogue inside comments
+  const readerRaw = `<buzz>9</buzz>
+<comment id="r1">"너, 진짜 갈 거야?" 이 대사 미쳤다ㅠㅠ</comment>
+<comment id="r2">작가님 다음화 시급해요ㅋㅋㅋ</comment>`;
+  const parsedReader = parseTagged(readerRaw, TAG_SCHEMAS.reader);
+  assert.equal(parsedReader.buzz, 9);
+  assert.equal(parsedReader.comments.length, 2);
+  assert.equal(parsedReader.comments[0].id, 'r1');
+  assert.match(parsedReader.comments[0].text, /"너, 진짜 갈 거야\?"/);
+
+  // 3. Outline & Chapters & Editor tags
+  const outlineRaw = `<episode number="1" phase="기">첫 만남</episode><episode number="2" phase="결">이별</episode>`;
+  assert.deepEqual(parseTagged(outlineRaw, TAG_SCHEMAS.outline), {
+    episodes: [
+      { number: 1, phase: '기', synopsis: '첫 만남' },
+      { number: 2, phase: '결', synopsis: '이별' },
+    ],
+  });
+  const editorRaw = `<verdict>minor</verdict><issue>오타 발견</issue><fix><find>가게를 열었따.</find><replace>가게를 열었다.</replace></fix>`;
+  assert.deepEqual(parseTagged(editorRaw, TAG_SCHEMAS.editor), {
+    verdict: 'minor',
+    issues: ['오타 발견'],
+    fixes: [{ find: '가게를 열었따.', replace: '가게를 열었다.' }],
+  });
+
+  // 4. Resilient parseObject for Memoria (thinking block + trailing comma + unescaped Korean dialogue quotes)
+  const messyJson = `<think>생각 중 {깨진 괄호</think>
+\`\`\`json{"beats": [{"episode": 1, "text": "그가 "돌아올게"라고 말했다.", "major": true,}],}\`\`\``;
+  const parsedJson = parseObject(messyJson);
+  assert.ok(parsedJson);
+  assert.equal(parsedJson.beats[0].text, '그가 "돌아올게"라고 말했다.');
+
+  // 5. connect() omits response_format for tag roles and falls back on 400 for memoria
+  const seenRequests = [];
+  const server = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const body = JSON.parse(Buffer.concat(chunks).toString());
+    seenRequests.push(body);
+    if (body.model === 'memoria-model' && body.response_format) {
+      res.writeHead(400, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: 'response_format not supported' }));
+      return;
+    }
+    const content = body.model === 'memoria-model'
+      ? '<think>정리 중 {x</think>{"beats": [{"episode": 1, "text": "기억",}],}'
+      : '<name>서하진</name><profile>대사: "귀찮게 하지 마."</profile><relation>라이벌</relation><blPosition>공</blPosition>';
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ choices: [{ message: { content }, finish_reason: 'stop' }] }));
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+
+  const prevKey = process.env.OPENAI_API_KEY;
+  process.env.OPENAI_API_KEY = 'test-key';
+  t.after(() => {
+    if (prevKey === undefined) delete process.env.OPENAI_API_KEY;
+    else process.env.OPENAI_API_KEY = prevKey;
+  });
+
+  const ask = await connect({
+    baseUrl: `http://127.0.0.1:${server.address().port}/v1`,
+    model: 'default-model',
+    reasoningEffort: '',
+    advancedMode: false,
+    roles: {
+      ...Object.fromEntries(Object.keys(roles).map((r) => [r, { model: '', reasoningEffort: '', systemPrompt: '', prompt: '' }])),
+      memoria: { model: 'memoria-model', reasoningEffort: '', systemPrompt: '', prompt: '' },
+    },
+  });
+
+  const charResult = await ask('character', '캐릭터 생성', { test: 1 }, { schema: TAG_SCHEMAS.character });
+  assert.equal(charResult.name, '서하진');
+  assert.match(charResult.profile, /"귀찮게 하지 마\."/);
+  assert.equal(seenRequests[0].response_format, undefined);
+
+  const memResult = await ask('memoria', '메모리아 추출', { test: 2 });
+  assert.equal(memResult.beats[0].text, '기억');
+  assert.ok(seenRequests[1].response_format);
+  assert.equal(seenRequests[2].response_format, undefined);
+});
+
+test('chat log importer parses SillyTavern JSONL, Marinara JSON, TXT and converts in rewrite/stitch modes', async (t) => {
+  // 1. SillyTavern JSONL with header, thinking block, OOC, and HTML status card
+  const stJsonl = [
+    JSON.stringify({ user_name: '도윤', character_name: '세진', chat_metadata: { integrity: 'x' } }),
+    JSON.stringify({ name: '도윤', is_user: true, mes: '((잠깐만 시간 점프))\n"늦어서 미안해."' }),
+    JSON.stringify({ name: '세진', is_user: false, mes: '<think>답변 고민</think>그가 고개를 돌렸다. "기다렸어."<details><summary>상태창</summary>호감도 50</details>' }),
+    JSON.stringify({ name: '도윤', is_user: true, mes: '나는 조용히 그의 옆에 앉았다.' }),
+  ].join('\n');
+  const parsedSt = parseChatLog(stJsonl);
+  assert.equal(parsedSt.format, 'SillyTavern JSONL');
+  assert.equal(parsedSt.messages.length, 3);
+  assert.equal(parsedSt.messages[0].text, '"늦어서 미안해."');
+  assert.doesNotMatch(parsedSt.messages[1].text, /<think>|상태창/);
+  assert.match(parsedSt.messages[1].text, /"기다렸어\."/);
+
+  // 2. Marinara-style JSON
+  const marinaraJson = JSON.stringify({
+    messages: [
+      { role: 'user', name: '민수', content: '문 좀 열어 줘.' },
+      { role: 'assistant', name: '하린', content: '"들어와." 그녀가 문고리를 놓았다.' },
+    ],
+  });
+  const parsedMar = parseChatLog(marinaraJson);
+  assert.equal(parsedMar.messages.length, 2);
+  assert.deepEqual(parsedMar.speakers, ['민수', '하린']);
+
+  // 3. Plain TXT speaker log
+  const txtLog = '도윤: 여긴 비가 많이 오네.\n세진: 우산 챙겼어?\n나는 고개를 저었다.';
+  const parsedTxt = parseChatLog(txtLog);
+  assert.equal(parsedTxt.messages.length, 2);
+  assert.match(parsedTxt.messages[1].text, /고개를 저었다/);
+
+  // 4. Chunking & generateEpisodesFromChat (new work -> stitch mode -> 2 episodes)
+  const chunks = sliceAndChunkChat(parsedSt.messages, { startTurn: 1, endTurn: 3, episodeCount: 2 });
+  assert.equal(chunks.length, 2);
+
+  const tmpDir = await mkdtemp(path.join(tmpdir(), 'joara-chat-import-'));
+  t.after(() => rm(tmpDir, { recursive: true, force: true }));
+  const calledRoles = [];
+  const created = await generateEpisodesFromChat({
+    dir: tmpDir,
+    work: { id: 'w-chat', requestedTitle: '', requestedAuthor: '', premise: '채팅 로그 기반 소설', genre: '로맨스', ending: '해피엔딩', tags: [], total: null },
+    episodes: [],
+    chunks,
+    mode: 'stitch',
+    extraInstruction: '원본 대사를 절대 바꾸지 말 것',
+    report: () => {},
+    ask: async (role, task, input) => {
+      calledRoles.push({ role, task, input });
+      if (role === 'story') {
+        return { title: '비 오는 밤', author: '채팅작가', blurb: '소개', plot: '줄거리', tags: ['재회'] };
+      }
+      if (role === 'chatNovel') {
+        return {
+          title: `${input.number}화 제목`,
+          body: `"${input.turnRange}" 원본 그대로 이어진 본문`,
+          summary: `${input.number}화 요약`,
+          continuity: `${input.number}화 설정`,
+          note: '',
+          mature: false,
+        };
+      }
+      throw new Error(`unexpected role: ${role}`);
+    },
+  });
+
+  assert.equal(created.length, 2);
+  assert.equal(created[0].number, 1);
+  assert.equal(created[1].number, 2);
+  assert.equal(created[0].sourceChat.mode, 'stitch');
+  assert.deepEqual(calledRoles.map((c) => c.role), ['story', 'chatNovel', 'chatNovel']);
+  assert.match(calledRoles[1].task, /원본 문체·전개 그대로 이어주기/);
+  assert.equal(calledRoles[2].input.previousEpisode.number, 1);
+
+  // 5. Rolling window (auto split) + one-by-one queue + explicit rangeOverride on a 100-turn chat
+  const longMessages = Array.from({ length: 100 }, (_, i) => ({
+    index: i + 1,
+    speaker: i % 2 === 0 ? '도윤' : '세진',
+    isUser: i % 2 === 0,
+    text: `${i + 1}번째 턴 대사입니다. `.repeat(40),
+  }));
+  const win = takeChatWindow(longMessages, { cursorTurn: 1, endTurn: 100, maxChars: 9500, maxTurns: 30 });
+  assert.equal(win.startTurn, 1);
+  assert.ok(win.endTurn < 40, `window should stay small, got ${win.endTurn}`);
+  assert.equal(win.isLastWindow, false);
+
+  const tmpQueueDir = await mkdtemp(path.join(tmpdir(), 'joara-chat-queue-'));
+  t.after(() => rm(tmpQueueDir, { recursive: true, force: true }));
+  const queueInit = {
+    filename: 'long.jsonl', format: 'SillyTavern JSONL', mode: 'rewrite', splitMode: 'auto',
+    startTurn: 1, endTurn: 100, cursorTurn: 1, chunkIndex: 0, chunks: [], extraInstruction: '',
+    messages: longMessages, completed: false,
+  };
+  const workQ = { id: 'w-q', requestedTitle: '긴채팅작', requestedAuthor: '작가', premise: '채팅', genre: '로맨스', ending: '해피엔딩', tags: [], total: null };
+  const firstStep = await generateNextChatEpisode({
+    dir: tmpQueueDir, work: workQ, episodes: [], queue: queueInit, report: () => {},
+    ask: async (role, _task, input) => {
+      if (role === 'story') return { title: '긴채팅작', author: '작가', blurb: '소개', plot: '줄거리', tags: ['로맨스'] };
+      // Verify we never sent the whole 100-turn transcript
+      assert.ok(input.chatTranscript.length < 12000);
+      return { title: '1화', body: '1화 본문', summary: '요약1', continuity: '설정1', note: '', mature: false, lastTurn: 12 };
+    },
+  });
+  assert.equal(firstStep.episode.number, 1);
+  assert.deepEqual(firstStep.episode.sourceChat, { mode: 'rewrite', startTurn: 1, endTurn: 12 });
+  assert.equal(firstStep.queue.cursorTurn, 13);
+  assert.equal(firstStep.queue.completed, false);
+
+  // Explicit rangeOverride (e.g. user chooses 13~25 turns for episode 2)
+  const secondStep = await generateNextChatEpisode({
+    dir: tmpQueueDir, work: workQ, episodes: [firstStep.episode], queue: firstStep.queue,
+    rangeOverride: { startTurn: 13, endTurn: 25 }, report: () => {},
+    ask: async (_role, _task, input) => {
+      assert.equal(input.turnRange, '13~25턴');
+      return { title: '2화', body: '2화 본문', summary: '요약2', continuity: '설정2', note: '', mature: false, lastTurn: 25 };
+    },
+  });
+  assert.equal(secondStep.episode.number, 2);
+  assert.deepEqual(secondStep.episode.sourceChat, { mode: 'rewrite', startTurn: 13, endTurn: 25 });
+  assert.equal(secondStep.queue.cursorTurn, 26);
 });

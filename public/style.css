@@ -505,3 +505,22 @@ legend{padding:0;margin-bottom:8px;font-weight:700}
 .cn-badge.off{color:#a62339}
 .cn-actions{display:flex;gap:8px;flex-wrap:wrap}
 .cn-link{color:#287cf0;text-decoration:underline}
+
+/* Chat log import (SillyTavern / Marinara -> Novel) */
+.chat-import-box { display: flex; flex-direction: column; gap: 10px; }
+.chat-summary-card { padding: 12px 14px; border: 1px solid var(--line, #e2e5ea); border-radius: 10px; background: var(--surface-alt, #f8f9fb); display: flex; flex-direction: column; gap: 6px; }
+.chat-summary-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.chat-format-badge { font-size: 12px; font-weight: 600; padding: 2px 8px; border-radius: 999px; background: var(--accent-soft, #e8f0fe); color: var(--accent, #2b6cb0); }
+.chat-summary-meta { margin: 0; font-size: 13px; color: var(--muted, #5a6370); }
+.chat-preview-line { margin: 0; font-size: 12.5px; color: var(--text, #222); line-height: 1.45; white-space: pre-wrap; word-break: break-word; padding-top: 4px; border-top: 1px dashed var(--line, #e2e5ea); }
+.chat-options-panel { display: flex; flex-direction: column; gap: 12px; }
+.chat-filter-row { display: flex; flex-wrap: wrap; gap: 12px 18px; }
+.chat-queue-bar { margin-top: 12px; padding: 12px 14px; border: 1px solid var(--line, #e2e5ea); border-radius: 10px; background: var(--surface-alt, #f8f9fb); display: flex; flex-direction: column; gap: 8px; }
+.chat-queue-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.chat-queue-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.chat-queue-controls { display: flex; flex-direction: column; gap: 6px; }
+.chat-queue-mode { max-width: 260px; font-size: 13px; padding: 6px 10px; border: 1px solid var(--line, #d8dce3); border-radius: 8px; background: #fff; }
+.chat-queue-instruction { width: 100%; font-size: 13px; padding: 8px 10px; border: 1px solid var(--line, #d8dce3); border-radius: 8px; resize: vertical; background: #fff; font-family: inherit; box-sizing: border-box; }
+.chat-queue-label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; font-weight: 600; color: var(--muted, #5a6370); }
+.write-body-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+.reader-next-direct { margin-top: 28px; display: flex; justify-content: center; }

@@ -1,6 +1,6 @@
 import http from 'node:http';
 import { randomBytes, randomUUID } from 'node:crypto';
-import { mkdir, readFile } from 'node:fs/promises';
+import { mkdir, readFile, rm } from 'node:fs/promises';
 import { spawn } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -8,7 +8,8 @@ import {
   atomicWrite, addRecord, defaultLibrary, deleteWorkDir, deviceFile, episodeFile, episodeNumbers, InputError,
   isId, libraryPath, names, readEpisodes, readJson, readPublications, readWork, records, saveKey, secretStatus, workDir, writeJson,
 } from './lib/storage.mjs';
-import { connect, generateCharacterProfile, generateEpisode, generateReaders, normalizeBase, OPENAI_BASE, resyncEpisodeMeta, reviseEpisodeText, roles } from './lib/generation.mjs';
+import { connect, generateCharacterProfile, generateEpisode, generateEpisodesFromChat, generateNextChatEpisode, generateReaders, normalizeBase, OPENAI_BASE, resyncEpisodeMeta, reviseEpisodeText, roles } from './lib/generation.mjs';
+import { parseChatLog, sliceAndChunkChat } from './lib/chat-import.mjs';
 import { qnaStatus, rankingPeriods, readerQuota, simulateAudience, TODAY_BEST_MIN_EPISODES } from './lib/audience.mjs';
 import { emptyMemoria, MEMORIA_CREDITS, normalizeMemoria } from './lib/memoria.mjs';
 
@@ -125,13 +126,13 @@ function json(response, value, status = 200) {
   response.end(JSON.stringify(value));
 }
 
-async function requestJson(request) {
+async function requestJson(request, maxBytes = 9_000_000) {
   if (request.headers['content-type']?.split(';')[0] !== 'application/json') throw new InputError('JSON 요청이 필요해요.', 415);
   const chunks = [];
   let bytes = 0;
   for await (const chunk of request) {
     bytes += chunk.length;
-    if (bytes > 9_000_000) throw new InputError('파일 용량이 너무 커요.', 413);
+    if (bytes > maxBytes) throw new InputError('파일 용량이 너무 커요.', 413);
     chunks.push(chunk);
   }
   try {
@@ -159,10 +160,39 @@ function serialize(key, action) {
   });
 }
 
+function chatQueueSummary(queue) {
+  if (!queue || !Array.isArray(queue.messages) || !queue.messages.length || queue.completed) return null;
+  const startTurn = Number(queue.startTurn) || 1;
+  const endTurn = Number(queue.endTurn) || queue.messages.length;
+  const cursorTurn = Number(queue.cursorTurn) || startTurn;
+  const totalRange = Math.max(1, endTurn - startTurn + 1);
+  const doneTurns = Math.max(0, Math.min(totalRange, cursorTurn - startTurn));
+  const remainingTurns = Math.max(0, endTurn - cursorTurn + 1);
+  if (remainingTurns <= 0) return null;
+  return {
+    active: true,
+    filename: queue.filename || '채팅 로그',
+    format: queue.format || '채팅',
+    mode: queue.mode === 'stitch' ? 'stitch' : 'rewrite',
+    splitMode: queue.splitMode === 'fixed' ? 'fixed' : 'auto',
+    startTurn,
+    endTurn,
+    cursorTurn,
+    totalTurns: queue.messages.length,
+    doneTurns,
+    totalRange,
+    remainingTurns,
+    chunkIndex: Number(queue.chunkIndex) || 0,
+    totalChunks: Array.isArray(queue.chunks) ? queue.chunks.length : 0,
+    extraInstruction: queue.extraInstruction || '',
+  };
+}
+
 async function summary(dir, work, episodes = null) {
-  const [prefs, plan, available] = await Promise.all([
+  const [prefs, plan, available, queue] = await Promise.all([
     readJson(path.join(dir, 'reading.json'), {}), readJson(path.join(dir, 'plan.json'), {}),
     episodes || readPublications(dir),
+    readJson(path.join(dir, 'chat-queue.json'), null),
   ]);
   const latest = available.at(-1);
   const qna = qnaStatus(work, plan, latest?.number || 0, Boolean(latest?.finale));
@@ -170,14 +200,16 @@ async function summary(dir, work, episodes = null) {
     id: work.id, title: work.requestedTitle || plan.story?.title || '제목을 기획 중인 작품',
     author: work.requestedAuthor || plan.story?.author || 'AI 작가',
     genre: work.genre, adult: Boolean(work.adult),
-    tags: [...new Set([...(work.tags || []), ...(plan.story?.tags || [])])].slice(0, 12), blurb: plan.story?.blurb || '', total: work.total || plan.story?.total || null,
+    tags: [...new Set([...(work.tags || []), ...(plan.story?.tags || [])])].slice(0, 12), blurb: work.blurb ?? plan.story?.blurb ?? '', total: work.total || plan.story?.total || null,
     count: available.length, latest: latest?.number || 0, finished: Boolean(latest?.finale),
     created: work.created, updated: latest?.date || work.created,
     cover: work.cover ? `/api/works/${work.id}/cover?v=${work.cover.file}` : '',
     favorite: Boolean(prefs.favorite), progress: prefs.progress || 0, views: prefs.views || {},
     liked: prefs.liked || {}, bookmarks: prefs.bookmarks || {}, ...qna,
     schedule: work.schedule || { mode: 'manual', hours: 6, time: '22:00', maxPerDay: 2, nextAt: null },
+    manualMode: Boolean(work.manualMode),
     audience: simulateAudience(work.id, available), job: jobs.get(dir) || null, hasPlan: Boolean(plan.story),
+    chatQueue: chatQueueSummary(queue),
     cannovel: work.cannovel || null,
   };
 }
@@ -232,7 +264,11 @@ async function createWork(root, input) {
   const tags = str(input.tags).split(/[#,\n]+/).map((tag) => tag.trim()).filter(Boolean);
   const work = {
     id: randomUUID(), requestedTitle: str(input.title), requestedAuthor: str(input.author),
-    premise: str(input.premise, Infinity, true),
+    premise: input.fromChat
+      ? (str(input.premise) || '채팅 로그 기반 소설')
+      : input.fromManual
+        ? (str(input.premise) || '직접 연재 작품')
+        : str(input.premise, Infinity, true),
     authorPersona: str(input.authorPersona),
     authorChattiness: Number.isFinite(Number(input.authorChattiness)) ? Math.min(100, Math.max(0, Math.round(Number(input.authorChattiness)))) : 50,
     writingStyle: str(input.writingStyle),
@@ -243,6 +279,7 @@ async function createWork(root, input) {
     protagonist: str(input.protagonist), supportingCast: str(input.supportingCast),
     total, genre: input.genre, adult: Boolean(input.adult), ending: input.ending,
     schedule: sanitizeSchedule(input.schedule),
+    manualMode: Boolean(input.fromManual || input.manualMode),
     tags: [...new Set(tags)].slice(0, 12), created: now(),
   };
   await writeJson(path.join(workDir(root, work.id), 'work.json'), work);
@@ -408,7 +445,7 @@ async function workRoute(request, response, settings, id, action) {
     const allowBanner = input.allowBanner !== false;
     const botName = str(input.botName || '', 60);
     const botUrl = str(input.botUrl || '', 300);
-    const synopsis = str(input.synopsis ?? plan?.story?.blurb ?? '', 2000);
+    const synopsis = str(input.synopsis ?? work.blurb ?? plan?.story?.blurb ?? '', 2000);
     const title = str(input.title || work.requestedTitle || plan?.story?.title || '제목 없는 작품', 120, true);
     const mergedTags = [...new Set([...(work.tags || []), ...(plan?.story?.tags || [])])].slice(0, 12);
 
@@ -572,8 +609,45 @@ async function workRoute(request, response, settings, id, action) {
     const input = await requestJson(request);
     return serialize(dir, async () => {
       const current = await readWork(dir);
+      const planPath = path.join(dir, 'plan.json');
+      const currentPlan = await readJson(planPath, null);
+      let nextTotal = current.total;
+      if (input.total !== undefined) {
+        const autoTotal = input.total === null || input.total === 'auto' || input.total === '';
+        if (autoTotal) {
+          nextTotal = null;
+        } else {
+          const parsedTotal = Number(input.total);
+          if (!Number.isInteger(parsedTotal) || parsedTotal < 1 || parsedTotal > 1000) {
+            throw new InputError('목표 회차는 1화에서 1,000화 사이의 정수로 입력해 주세요.');
+          }
+          nextTotal = parsedTotal;
+        }
+      }
+      const nextGenre = input.genre !== undefined
+        ? (genres.includes(input.genre) ? input.genre : current.genre)
+        : current.genre;
+      const nextEnding = input.ending !== undefined
+        ? (endings.includes(input.ending) ? input.ending : current.ending)
+        : current.ending;
+      const nextTags = input.tags !== undefined
+        ? [...new Set((Array.isArray(input.tags) ? input.tags.join(',') : str(input.tags)).split(/[#,\n]+/).map((t) => t.trim()).filter(Boolean))].slice(0, 12)
+        : current.tags;
+      const nextTitle = input.title !== undefined ? str(input.title, 100) : current.requestedTitle;
+      const nextAuthor = input.author !== undefined ? str(input.author, 40) : current.requestedAuthor;
+      const nextBlurb = input.blurb !== undefined ? str(input.blurb, 2000) : current.blurb;
+      const nextPremise = input.premise !== undefined ? (str(input.premise) || current.premise) : current.premise;
       const updated = {
         ...current,
+        requestedTitle: nextTitle,
+        requestedAuthor: nextAuthor,
+        ...(nextBlurb !== undefined ? { blurb: nextBlurb } : {}),
+        premise: nextPremise,
+        genre: nextGenre,
+        adult: input.adult !== undefined ? Boolean(input.adult) : Boolean(current.adult),
+        ending: nextEnding,
+        total: nextTotal,
+        tags: nextTags,
         ...(typeof input.authorPersona === 'string' ? { authorPersona: str(input.authorPersona) } : {}),
         ...(input.authorChattiness !== undefined ? { authorChattiness: Math.min(100, Math.max(0, Math.round(Number(input.authorChattiness) || 0))) } : {}),
         ...(typeof input.writingStyle === 'string' ? { writingStyle: str(input.writingStyle) } : {}),
@@ -584,6 +658,20 @@ async function workRoute(request, response, settings, id, action) {
         ...(input.clearLegacyCast ? { protagonist: '', supportingCast: '' } : {}),
       };
       await writeJson(path.join(dir, 'work.json'), updated);
+      if (currentPlan?.story) {
+        const nextStory = { ...currentPlan.story };
+        if (input.title !== undefined && nextTitle) nextStory.title = nextTitle;
+        if (input.author !== undefined && nextAuthor) nextStory.author = nextAuthor;
+        if (input.blurb !== undefined) nextStory.blurb = nextBlurb;
+        if (input.tags !== undefined) nextStory.tags = [];
+        if (input.total !== undefined) {
+          if (nextTotal) nextStory.total = nextTotal;
+          else delete nextStory.total;
+        }
+        if (typeof input.authorPersona === 'string' && input.authorPersona.trim()) nextStory.authorPersona = str(input.authorPersona);
+        if (typeof input.writingStyle === 'string' && input.writingStyle.trim()) nextStory.writingStyle = str(input.writingStyle);
+        await writeJson(planPath, { ...currentPlan, story: nextStory });
+      }
       return json(response, { saved: true });
     });
   }
@@ -629,6 +717,15 @@ async function workRoute(request, response, settings, id, action) {
       return json(response, { schedule: nextSchedule });
     });
   }
+  if (!get && action === 'manual-mode') {
+    const input = await requestJson(request);
+    return serialize(dir, async () => {
+      const current = await readWork(dir);
+      const manualMode = Boolean(input.manualMode);
+      await writeJson(path.join(dir, 'work.json'), { ...current, manualMode });
+      return json(response, { manualMode });
+    });
+  }
   if (!get && action === 'favorite') {
     const { favorite } = await requestJson(request);
     return saveReading(dir, response, (prefs) => { prefs.favorite = Boolean(favorite); });
@@ -666,6 +763,203 @@ async function workRoute(request, response, settings, id, action) {
       }
     });
     return json(response, { started: true }, 202);
+  }
+  if (!get && action === 'import-chat') {
+    const input = await requestJson(request, 20_000_000);
+    const mode = input.mode === 'stitch' ? 'stitch' : 'rewrite';
+    const splitMode = input.splitMode === 'fixed' ? 'fixed' : 'auto';
+    const parsed = parseChatLog(input.text, {
+      stripThinking: input.stripThinking !== false,
+      stripOoc: input.stripOoc !== false,
+      stripHtml: input.stripHtml !== false,
+    });
+    const startTurn = Math.max(1, Math.min(parsed.messages.length, Math.round(Number(input.startTurn) || 1)));
+    const endTurn = Math.max(startTurn, Math.min(parsed.messages.length, Math.round(Number(input.endTurn) || parsed.messages.length)));
+    const chunks = splitMode === 'fixed'
+      ? sliceAndChunkChat(parsed.messages, { startTurn, endTurn, episodeCount: input.episodeCount })
+      : [];
+    const extraInstruction = str(input.instruction, 3000);
+    const queue = {
+      filename: str(input.filename, 120) || '채팅 로그',
+      format: parsed.format,
+      mode,
+      splitMode,
+      startTurn,
+      endTurn,
+      cursorTurn: startTurn,
+      chunkIndex: 0,
+      chunks,
+      extraInstruction,
+      messages: parsed.messages,
+      completed: false,
+      created: now(),
+    };
+    const queuePath = path.join(dir, 'chat-queue.json');
+    if (input.generateNow === false) {
+      await serialize(dir, () => writeJson(queuePath, queue));
+      return json(response, { started: false, queued: true, format: parsed.format, turns: endTurn - startTurn + 1 }, 200);
+    }
+    const claimed = await serialize(dir, async () => {
+      if (jobs.get(dir)?.running) return false;
+      const latestWork = await readWork(dir);
+      if (!latestWork) throw new InputError('작품을 찾을 수 없어요.', 404);
+      await writeJson(queuePath, queue);
+      jobs.set(dir, { running: true, stage: '채팅 로그 첫 회차 변환을 준비하는 중' });
+      return latestWork;
+    });
+    if (!claimed) return json(response, { started: false }, 202);
+    background(dir, async (report) => {
+      const episodes = await readEpisodes(dir);
+      if (episodes.some((item, index) => item.number !== index + 1)) {
+        throw new InputError('동기화 중 빠진 회차가 있어요. 동기화가 끝난 후 다시 시도해 주세요.');
+      }
+      const ask = await connect(settings);
+      await generateNextChatEpisode({
+        dir, work: claimed, episodes, queue, ask, report,
+        memoriaEnabled: Boolean(settings.memoriaEnabled),
+        memoriaOptions: {
+          trigger: settings.memoriaTrigger,
+          everyEpisodes: settings.memoriaEveryEpisodes,
+          tokenThreshold: settings.memoriaTokenThreshold,
+        },
+        onEpisodeCreated: settings.readerComments
+          ? async (episode, allPublished) => {
+            report(`${episode.number}화에 AI 독자가 댓글을 다는 중`);
+            try {
+              await generateReaders({
+                dir, work: claimed, episodes: allPublished.slice(0, -1), episode, ask,
+                allowNegative: Boolean(settings.allowNegativeComments),
+              });
+            } catch { /* Keep converted episode even if reader comments fail. */ }
+          }
+          : null,
+      });
+    });
+    return json(response, { started: true, format: parsed.format, splitMode, turns: endTurn - startTurn + 1 }, 202);
+  }
+  if (!get && action === 'chat-queue/next') {
+    const input = await requestJson(request);
+    const queue = await readJson(path.join(dir, 'chat-queue.json'), null);
+    if (!queue || !Array.isArray(queue.messages) || !queue.messages.length || queue.completed) {
+      throw new InputError('대기 중인 채팅 로그가 없어요.');
+    }
+    const rangeOverride = (input.startTurn && input.endTurn)
+      ? { startTurn: Number(input.startTurn), endTurn: Number(input.endTurn) }
+      : null;
+    const globalInst = input.globalInstruction !== undefined ? str(input.globalInstruction, 3000) : undefined;
+    const episodeInstruction = input.episodeInstruction !== undefined
+      ? str(input.episodeInstruction, 3000)
+      : (input.globalInstruction === undefined && input.instruction !== undefined ? str(input.instruction, 3000) : '');
+    const nextQueue = {
+      ...queue,
+      ...(globalInst !== undefined ? { extraInstruction: globalInst } : {}),
+      ...(input.mode === 'stitch' || input.mode === 'rewrite' ? { mode: input.mode } : {}),
+    };
+    const claimed = await serialize(dir, async () => {
+      if (jobs.get(dir)?.running) return false;
+      const latestWork = await readWork(dir);
+      if (!latestWork) throw new InputError('작품을 찾을 수 없어요.', 404);
+      if (globalInst !== undefined || input.mode === 'stitch' || input.mode === 'rewrite') {
+        await writeJson(path.join(dir, 'chat-queue.json'), nextQueue);
+      }
+      jobs.set(dir, { running: true, stage: '다음 채팅 회차 변환을 준비하는 중' });
+      return latestWork;
+    });
+    if (!claimed) return json(response, { started: false }, 202);
+    background(dir, async (report) => {
+      const episodes = await readEpisodes(dir);
+      if (episodes.some((item, index) => item.number !== index + 1)) {
+        throw new InputError('동기화 중 빠진 회차가 있어요. 동기화가 끝난 후 다시 시도해 주세요.');
+      }
+      const ask = await connect(settings);
+      await generateNextChatEpisode({
+        dir, work: claimed, episodes, queue: nextQueue, rangeOverride, episodeInstruction, ask, report,
+        memoriaEnabled: Boolean(settings.memoriaEnabled),
+        memoriaOptions: {
+          trigger: settings.memoriaTrigger,
+          everyEpisodes: settings.memoriaEveryEpisodes,
+          tokenThreshold: settings.memoriaTokenThreshold,
+        },
+        onEpisodeCreated: settings.readerComments
+          ? async (episode, allPublished) => {
+            report(`${episode.number}화에 AI 독자가 댓글을 다는 중`);
+            try {
+              await generateReaders({
+                dir, work: claimed, episodes: allPublished.slice(0, -1), episode, ask,
+                allowNegative: Boolean(settings.allowNegativeComments),
+              });
+            } catch { /* Keep converted episode even if reader comments fail. */ }
+          }
+          : null,
+      });
+    });
+    return json(response, { started: true }, 202);
+  }
+  if (!get && action === 'chat-queue/clear') {
+    await serialize(dir, () => rm(path.join(dir, 'chat-queue.json'), { force: true }));
+    return json(response, { cleared: true });
+  }
+  if (!get && action === 'episodes') {
+    const input = await requestJson(request);
+    const title = str(input.title, 120, true);
+    const body = str(input.body, 100000, true);
+    const note = str(input.note, 3000);
+    const finale = Boolean(input.finale);
+    const triggerReaders = Boolean(input.triggerReaders);
+    const syncMeta = Boolean(input.syncMeta);
+    const created = await serialize(dir, async () => {
+      const latestWork = await readWork(dir);
+      if (!latestWork) throw new InputError('작품을 찾을 수 없어요.', 404);
+      const episodes = await readEpisodes(dir);
+      if (episodes.some((item, index) => item.number !== index + 1)) {
+        throw new InputError('동기화 중 빠진 회차가 있어요. 동기화가 끝난 후 다시 시도해 주세요.');
+      }
+      const last = episodes.at(-1);
+      const number = (last?.number || 0) + 1;
+      const episode = {
+        number,
+        title,
+        body,
+        summary: '',
+        continuity: last?.continuity || '',
+        note,
+        answers: [],
+        answered: [],
+        date: now(),
+        finale,
+        mature: Boolean(latestWork.adult || input.mature),
+        coverGiftId: null,
+        repliedComments: [],
+        manual: true,
+      };
+      await writeJson(episodeFile(dir, number), episode);
+      return { latestWork, episodes, episode };
+    });
+    if ((triggerReaders || syncMeta) && (await secretStatus()).hasKey && !jobs.get(dir)?.running) {
+      background(dir, async (report) => {
+        const ask = await connect(settings);
+        let savedEp = created.episode;
+        if (syncMeta) {
+          report(`${savedEp.number}화 요약과 연재 설정을 정리하는 중`);
+          try {
+            const meta = await resyncEpisodeMeta({ dir, episode: savedEp, ask });
+            savedEp = { ...savedEp, summary: meta.summary, continuity: meta.continuity };
+            await serialize(dir, async () => {
+              const current = await readJson(episodeFile(dir, savedEp.number));
+              if (current) await writeJson(episodeFile(dir, savedEp.number), { ...current, summary: meta.summary, continuity: meta.continuity });
+            });
+          } catch { /* Keep manually written episode even if optional AI meta sync fails. */ }
+        }
+        if (triggerReaders) {
+          report(`${savedEp.number}화에 AI 독자가 댓글을 다는 중`);
+          await generateReaders({
+            dir, work: created.latestWork, episodes: created.episodes, episode: savedEp, ask,
+            allowNegative: Boolean(settings.allowNegativeComments),
+          });
+        }
+      });
+    }
+    return json(response, { number: created.episode.number, episode: created.episode }, 201);
   }
   if (!episodeRoute) throw new InputError('페이지를 찾을 수 없어요.', 404);
   const number = Number(episodeRoute[1]);
@@ -903,6 +1197,25 @@ const server = http.createServer(async (request, response) => {
         if (input.apiKey || input.clearKey) await saveKey(str(input.apiKey, 1000));
         await writeJson(settingsFile, next);
         return json(response, { saved: true });
+      });
+    }
+    if (url.pathname === '/api/chat-import/parse' && method === 'POST') {
+      const input = await requestJson(request, 20_000_000);
+      const parsed = parseChatLog(input.text, {
+        stripThinking: input.stripThinking !== false,
+        stripOoc: input.stripOoc !== false,
+        stripHtml: input.stripHtml !== false,
+      });
+      const preview = parsed.messages.slice(0, 3).map(({ index, speaker, text }) => ({
+        index, speaker, text: text.slice(0, 140),
+      }));
+      return json(response, {
+        format: parsed.format,
+        count: parsed.messages.length,
+        totalChars: parsed.totalChars,
+        speakers: parsed.speakers,
+        suggestedEpisodes: parsed.suggestedEpisodes,
+        preview,
       });
     }
     if (url.pathname === '/api/ai/character' && method === 'POST') {

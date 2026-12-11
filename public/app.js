@@ -51,6 +51,9 @@ let editorEntryScrollY = 0;
 let savedSelectionInstruction = '';
 let savedFullEditInstruction = '';
 let savedCharReviseInstruction = '';
+let pendingChatImport = null;
+const savedChatQueueGlobalInstructions = new Map();
+const savedChatQueueEpisodeInstructions = new Map();
 
 const icons = {
   home: '<path d="m3 10 8-7a1.5 1.5 0 0 1 2 0l8 7v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M12 14v4"/>',
@@ -504,21 +507,42 @@ function detail(item) {
     <h2>${item.adult ? '<span class="adult-pill">19</span> ' : ''}${escape(item.title)} ${item.audience?.todayBest ? '<span class="today-best-pill">투베</span>' : ''}</h2>
     <div class="work-author"><button type="button" class="author-trigger" data-action="author-popup">✎ ${escape(item.author)}</button></div>${scores(item)}
     <div class="tags">${tags(item.tags)}</div>${item.blurb ? `<button class="blurb ${expanded ? 'expanded' : ''}" data-action="blurb" aria-expanded="${expanded}">${escape(item.blurb)}<span aria-hidden="true">${expanded ? '⌃' : '⌄'}</span></button>` : ''}
-    <div class="progress-line"><span>${item.finished ? '완결' : '연재 중'}</span> <strong>총 ${item.count}화</strong>${item.finished ? '' : `<button type="button" class="sched-pill ${!schedText || item.schedule?.enabled === false ? 'paused' : ''}" data-action="schedule-dialog" title="이 작품의 자동 연재 설정">${escape(schedText || '자동 연재 OFF')}</button>`}</div>
+    <div class="progress-line"><span>${item.finished ? '완결' : '연재 중'}</span> <strong>총 ${item.count}화</strong>${item.finished ? '' : `<button type="button" class="sched-pill ${item.manualMode ? '' : 'paused'}" data-action="toggle-manual-mode" aria-pressed="${Boolean(item.manualMode)}" title="직접 쓰기 모드 전환">${item.manualMode ? '직접 쓰기 ON' : '직접 쓰기 OFF'}</button><button type="button" class="sched-pill ${!schedText || item.schedule?.enabled === false ? 'paused' : ''}" data-action="schedule-dialog" title="이 작품의 자동 연재 설정">${escape(schedText || '자동 연재 OFF')}</button>`}</div>
     <div class="work-actions"><button class="outline ${item.favorite ? 'selected' : ''}" data-action="favorite" data-id="${item.id}" aria-pressed="${item.favorite}">${icon('star')}선호작</button>
     <button class="outline" data-action="gift" data-id="${item.id}">${icon('gift')}표지 선물하기</button>
     ${item.qnaOpen ? `<button class="outline qna-open-btn" data-action="question" data-id="${item.id}" title="${escape(item.qnaReason)}">${icon('chat')}작가 Q&amp;A</button>` : ''}
-    <a class="outline" href="#lore/${item.id}">설정·월드인포</a>
+    <a class="outline" href="#lore/${item.id}">작품·설정 편집</a>
+    <button class="outline" data-action="import-chat-dialog" ${item.job?.running ? 'disabled' : ''}>채팅 로그 변환</button>
     <button class="outline" data-action="memoria">메모리아 서고</button>
     <button class="outline" data-action="plan">스포일러 보기</button>
     <button class="outline qna-open-btn" data-action="publish-cannovel">${item.cannovel ? '캔노벨 동기화' : '캔노벨 출품'}</button>
     <button class="outline danger-btn" data-action="delete-work">작품 삭제</button></div>
     ${item.qnaOpen ? `<p class="qna-cue">${escape(item.qnaReason)} — 지금 질문을 남길 수 있어요!</p>` : ''}
+    ${item.chatQueue?.active ? `<div class="chat-queue-bar">
+      <div class="chat-queue-head">
+        <strong>채팅 대기열 · ${escape(item.chatQueue.filename)}</strong>
+        <span class="chat-format-badge">${item.chatQueue.mode === 'stitch' ? '원본 이어주기' : '기반 소설 쓰기'} · ${item.chatQueue.splitMode === 'fixed' ? `${item.chatQueue.chunkIndex}/${item.chatQueue.totalChunks}화` : 'AI 자동 끊기'}</span>
+      </div>
+      <p class="chat-summary-meta">진행: <b>${item.chatQueue.doneTurns} / ${item.chatQueue.totalRange}턴</b> 완료 · 다음 시작: <b>${item.chatQueue.cursorTurn}턴</b> (끝: ${item.chatQueue.endTurn}턴)</p>
+      <div class="chat-queue-controls">
+        <select class="chat-queue-mode" data-chat-queue-mode aria-label="변환 방식">
+          <option value="rewrite" ${item.chatQueue.mode !== 'stitch' ? 'selected' : ''}>채팅 기반 소설 쓰기</option>
+          <option value="stitch" ${item.chatQueue.mode === 'stitch' ? 'selected' : ''}>원본 문체·전개 그대로 이어주기</option>
+        </select>
+        <label class="chat-queue-label"><span>전체 지시 (모든 화 공통)</span><textarea class="chat-queue-instruction" data-chat-queue-global data-work-id="${item.id}" rows="2" maxlength="3000" placeholder="예: 유저 이름은 도윤으로 통일 / 1인칭 시점 유지 / 대사 생략 없이 그대로">${escape(savedChatQueueGlobalInstructions.has(item.id) ? savedChatQueueGlobalInstructions.get(item.id) : (item.chatQueue.extraInstruction || ''))}</textarea></label>
+        <label class="chat-queue-label"><span>이번 화 지시 (이번 1화만)</span><textarea class="chat-queue-instruction" data-chat-queue-episode data-work-id="${item.id}" rows="2" maxlength="3000" placeholder="예: 이번 화는 마지막 장면에서 여운 남기며 끊어줘">${escape(savedChatQueueEpisodeInstructions.get(item.id) || '')}</textarea></label>
+      </div>
+      <div class="chat-queue-actions">
+        <button type="button" class="primary" data-action="chat-queue-next" ${item.job?.running ? 'disabled' : ''}>${item.job?.running ? '변환 중…' : `다음 채팅 화 변환 (${item.chatQueue.cursorTurn}턴부터)`}</button>
+        <button type="button" class="outline" data-action="chat-queue-range" ${item.job?.running ? 'disabled' : ''}>턴 구간 지정 변환</button>
+        <button type="button" class="outline" data-action="chat-queue-clear" ${item.job?.running ? 'disabled' : ''}>대기열 비우기</button>
+      </div>
+    </div>` : ''}
     ${item.conflict ? '<p class="job-status job-error" role="status">동기화 충돌 사본이 있어요. 작품 폴더에서 두 버전을 확인할 수 있어요.</p>' : ''}${jobStatus(item)}</section>
   <div class="section-break"></div><section class="episodes"><nav class="detail-tabs">${['연재 목록', '작가의 다른작품', '맞춤추천'].map((value) => `<button class="${section === value ? 'selected' : ''}" data-action="section" data-value="${value}">${value}</button>`).join('')}</nav>
   ${section === '연재 목록' ? `<div class="episode-toolbar"><button class="${bookmarkOnly ? 'selected' : ''}" data-action="bookmark-filter" aria-pressed="${bookmarkOnly}">북마크만${bookmarkCount ? ` (${bookmarkCount})` : ''}</button>·<button class="${sort === '최신순' ? 'selected' : ''}" data-action="sort" data-value="최신순">최신순</button>·<button class="${sort === '1화부터' ? 'selected' : ''}" data-action="sort" data-value="1화부터">1화부터</button></div>
     ${ordered.length ? [...groups].map(([group, entries]) => `<h3 class="episode-group">${escape(group)}</h3>${entries.map((entry) => `<a class="episode-row" href="${hrefRead(item, entry.number)}"><span class="ep-title-line">${isRecentEpisode(entry.date) ? '<b class="ep-new">NEW</b> ' : ''}${entry.mature ? '<b class="ep-19">19</b> ' : ''}<b class="free">${item.adult ? '노블' : 'FREE'}</b> ${entry.number}화 ${escape(entry.title)}${item.bookmarks?.[entry.number] ? ' <small class="ep-bookmark-tag">북마크</small>' : ''}${entry.finale ? ' <small class="finale">완결</small>' : ''}</span><small class="ep-meta"><span>${date(entry.date)}</span><span>${(entry.length / 1000).toFixed(1)} K</span><span class="ep-stat">${icon('eye')}${formatCount(episodeViews(item, entry.number))}</span><span class="ep-stat">${icon('like')}${formatCount(episodeLikes(item, entry.number))}</span><span class="ep-stat">${icon('chat')}${formatCount(entry.comments || 0)}</span>${item.views[entry.number] ? '<span class="ep-read">읽음</span>' : ''}</small></a>`).join('')}`).join('') : empty(bookmarkOnly ? '북마크한 회차가 없어요.' : '아직 연재된 회차가 없어요.')}` : related.length ? `<div class="card-row related">${related.map(card).join('')}</div>` : empty('표시할 작품이 없어요.')}</section>
-    <div class="work-bottom">${item.latest ? `<a href="${hrefRead(item, item.progress || 1)}">${item.progress ? `${item.progress}화 이어 읽기` : '1화 무료보기'}</a>` : ''}${item.finished ? '' : `<button data-action="generate" ${item.job?.running ? 'disabled' : ''}>${item.job?.running ? '연재 준비 중…' : schedText ? `지금 바로 ${item.latest + 1}화 받기` : `${item.latest + 1}화 작성하기`}</button>`}</div>`;
+    <div class="work-bottom">${item.latest ? `<a href="${hrefRead(item, item.progress || 1)}">${item.progress ? `${item.progress}화 이어 읽기` : '1화 무료보기'}</a>` : ''}${item.finished ? '' : (item.manualMode ? `<a href="#write/${item.id}">${item.latest + 1}화 직접 쓰기</a>` : `<button data-action="generate" ${item.job?.running ? 'disabled' : ''}>${item.job?.running ? '연재 준비 중…' : schedText ? `지금 바로 ${item.latest + 1}화 받기` : `${item.latest + 1}화 작성하기`}</button>`)}</div>`;
 }
 
 function reader(item, entry) {
@@ -552,7 +576,7 @@ function reader(item, entry) {
       </div>
       <div class="hud-center">
         ${previous ? `<a class="hud-nav" href="${hrefRead(item, previous.number)}">‹ 이전화</a>` : '<span class="hud-nav disabled">‹ 이전화</span>'}
-        ${next ? `<a class="hud-nav" href="${hrefRead(item, next.number)}">다음화 ›</a>` : item.finished ? '<span class="hud-nav disabled">완결</span>' : `<button type="button" class="hud-nav" data-action="generate" ${item.job?.running ? 'disabled' : ''}>${item.job?.running ? '작성 중…' : '다음화 작성 ›'}</button>`}
+        ${next ? `<a class="hud-nav" href="${hrefRead(item, next.number)}">다음화 ›</a>` : item.finished ? '<span class="hud-nav disabled">완결</span>' : (item.manualMode ? `<a class="hud-nav" href="#write/${item.id}">다음화 직접 쓰기 ›</a>` : `<button type="button" class="hud-nav" data-action="generate" ${item.job?.running ? 'disabled' : ''}>${item.job?.running ? '작성 중…' : '다음화 작성 ›'}</button>`)}
       </div>
       <div class="hud-right">
         <a class="hud-btn" href="${hrefWork(item)}" aria-label="목록">${icon('menu')}<span>목록</span></a>
@@ -864,7 +888,125 @@ function parseWorldInfoJson(data) {
   return parsed;
 }
 
+function chatImportFieldsHtml({ inCreate = false } = {}) {
+  return `<div class="chat-import-box" data-chat-import-box>
+    <div class="section-actions">
+      <button type="button" class="outline" data-action="pick-chat-file">채팅 파일 불러오기 (.jsonl · .json · .txt)</button>
+      <button type="button" class="outline" data-action="clear-chat-file" hidden>파일 지우기</button>
+      <input type="file" accept=".jsonl,.json,.txt,text/plain,application/json" data-chat-file hidden>
+    </div>
+    <p class="field-hint">${inCreate
+      ? '실리태번(.jsonl/.txt)이나 마리나라(.json) 채팅 로그를 올리면 바로 소설 회차로 변환해 연재를 시작할 수 있어요. 역할별 설정의 [채팅 소설화] 모델을 따로 지정할 수 있습니다.'
+      : '실리태번(.jsonl/.txt)이나 마리나라(.json) 채팅 로그를 올려 이 작품의 다음 회차들로 변환해 추가해요. AI 설정의 [채팅 소설화] 모델을 따로 지정할 수 있습니다.'}</p>
+    <div class="chat-summary-card" data-chat-summary hidden></div>
+    <div class="chat-options-panel" data-chat-options hidden>
+      <fieldset><legend>변환 방식</legend><div class="choices">
+        <label><input type="radio" name="chatMode" value="rewrite" checked><span>채팅 기반 소설 쓰기</span></label>
+        <label><input type="radio" name="chatMode" value="stitch"><span>원본 문체·전개 그대로 이어주기</span></label>
+      </div><p class="field-hint">• <b>기반 소설 쓰기</b>: 채팅을 원작 삼아 웹소설 문체·묘사로 본격 각색<br>• <b>원본 그대로 이어주기</b>: 원본 문체·대사·전개를 살리고 턴 끊김만 소설처럼 연결</p></fieldset>
+      <fieldset><legend>회차 나누기</legend><div class="choices">
+        <label><input type="radio" name="chatSplitMode" value="auto" data-chat-split-radio checked><span>AI가 장면별로 자동 끊기 (추천)</span></label>
+        <label><input type="radio" name="chatSplitMode" value="fixed" data-chat-split-radio><span>회차 수 직접 지정</span></label>
+      </div><p class="field-hint">• 채팅은 대기열에 저장되어 <b>한 번에 1화씩</b>만 변환돼요. 1화를 읽고 수정한 뒤 다음 화를 이어서 뽑을 수 있어요.<br>• 1,000턴이 넘는 긴 채팅도 앞부분 1화 분량만 잘라 보내므로 요금 폭탄 걱정이 없어요.</p></fieldset>
+      <div class="form-columns">
+        <label>시작 턴<input type="number" name="chatStartTurn" min="1" step="1" value="1"></label>
+        <label>끝 턴<input type="number" name="chatEndTurn" min="1" step="1" value="1"></label>
+        <label data-chat-fixed-count hidden>나눌 회차 수 (1~20화)<input type="number" name="chatEpisodeCount" min="1" max="20" step="1" value="1"></label>
+      </div>
+      <div class="chat-filter-row">
+        <label class="checkbox"><input type="checkbox" name="chatStripThinking" data-chat-filter checked>&lt;think&gt; 추론 제거</label>
+        <label class="checkbox"><input type="checkbox" name="chatStripOoc" data-chat-filter checked>OOC((...)) 제거</label>
+        <label class="checkbox"><input type="checkbox" name="chatStripHtml" data-chat-filter checked>HTML/상태창 정리</label>
+      </div>
+      ${textArea('추가 변환 지시 (선택)', 'chatInstruction', 'rows="2" maxlength="3000" placeholder="예: 유저 이름은 도윤으로 통일 / 1인칭 시점 유지 / 감정 묘사를 더 풍부하게"')}
+    </div>
+  </div>`;
+}
+
+function chatImportDialog(item) {
+  pendingChatImport = null;
+  openDialog(`${item.title} · 채팅 로그 변환`, `<form class="stack-form" data-form="import-chat" data-id="${item.id}">
+    ${chatImportFieldsHtml({ inCreate: false })}
+    <p class="form-error" role="alert" hidden></p>
+    ${submit('대기열 등록 & 첫 1화 변환')}
+  </form>`);
+}
+
+function chatQueueRangeDialog(item) {
+  const q = item?.chatQueue;
+  if (!q) return;
+  const defaultStart = q.cursorTurn || 1;
+  const defaultEnd = Math.min(q.endTurn || q.totalTurns, defaultStart + 19);
+  const currentGlobal = savedChatQueueGlobalInstructions.has(item.id)
+    ? savedChatQueueGlobalInstructions.get(item.id)
+    : (q.extraInstruction || '');
+  const currentEp = savedChatQueueEpisodeInstructions.get(item.id) || '';
+  openDialog('턴 구간 지정해서 1화 변환', `<form class="stack-form" data-form="chat-queue-range" data-id="${item.id}">
+    <p class="field-hint">대기열에 저장된 <b>${escape(q.filename)}</b> (총 ${q.totalTurns}턴) 중에서 원하는 턴 범위만 딱 1화로 변환해요.</p>
+    <div class="form-columns">
+      <label>시작 턴<input type="number" name="startTurn" min="1" max="${q.totalTurns}" step="1" value="${defaultStart}" required></label>
+      <label>끝 턴<input type="number" name="endTurn" min="1" max="${q.totalTurns}" step="1" value="${defaultEnd}" required></label>
+    </div>
+    <label>변환 방식<select name="mode">
+      <option value="rewrite" ${q.mode !== 'stitch' ? 'selected' : ''}>채팅 기반 소설 쓰기</option>
+      <option value="stitch" ${q.mode === 'stitch' ? 'selected' : ''}>원본 문체·전개 그대로 이어주기</option>
+    </select></label>
+    <label>전체 지시 (모든 화 공통)<textarea name="globalInstruction" rows="2" maxlength="3000" placeholder="모든 화에 계속 유지할 지시">${escape(currentGlobal)}</textarea></label>
+    <label>이번 화 지시 (이번 1화만)<textarea name="episodeInstruction" rows="2" maxlength="3000" placeholder="이번 구간에만 적용할 지시">${escape(currentEp)}</textarea></label>
+    <p class="form-error" role="alert" hidden></p>
+    ${submit('이 구간을 1화로 변환하기')}
+  </form>`);
+}
+
+function renderChatImportSummary(box, filename, meta) {
+  const summaryEl = box.querySelector('[data-chat-summary]');
+  const optionsEl = box.querySelector('[data-chat-options]');
+  const clearBtn = box.querySelector('[data-action="clear-chat-file"]');
+  const form = box.closest('form');
+  const premiseEl = form?.dataset.form === 'create' ? form.querySelector('textarea[name="premise"]') : null;
+  if (!meta) {
+    if (summaryEl) { summaryEl.hidden = true; summaryEl.innerHTML = ''; }
+    if (optionsEl) optionsEl.hidden = true;
+    if (clearBtn) clearBtn.hidden = true;
+    if (premiseEl) premiseEl.required = true;
+    return;
+  }
+  if (premiseEl) premiseEl.required = false;
+  if (clearBtn) clearBtn.hidden = false;
+  if (optionsEl) optionsEl.hidden = false;
+  const startInput = box.querySelector('input[name="chatStartTurn"]');
+  const endInput = box.querySelector('input[name="chatEndTurn"]');
+  const countInput = box.querySelector('input[name="chatEpisodeCount"]');
+  if (startInput) { startInput.max = String(meta.count); if (Number(startInput.value) > meta.count || !startInput.value) startInput.value = '1'; }
+  if (endInput) { endInput.max = String(meta.count); endInput.value = String(meta.count); }
+  if (countInput) { countInput.max = String(Math.min(20, meta.count)); countInput.value = String(meta.suggestedEpisodes || 1); }
+  if (summaryEl) {
+    const previewHtml = (meta.preview || []).map((p) => `<p class="chat-preview-line"><strong>${p.index}턴 · ${escape(p.speaker)}</strong> ${escape(p.text)}${p.text.length >= 140 ? '…' : ''}</p>`).join('');
+    summaryEl.innerHTML = `<div class="chat-summary-head"><strong>${escape(filename || '채팅 로그')}</strong><span class="chat-format-badge">${escape(meta.format)}</span></div>
+      <p class="chat-summary-meta">총 <b>${meta.count}턴</b> · 약 <b>${meta.totalChars.toLocaleString()}자</b>${meta.speakers?.length ? ` · 화자: ${escape(meta.speakers.join(', '))}` : ''}</p>
+      ${previewHtml}`;
+    summaryEl.hidden = false;
+  }
+}
+
+async function refreshChatImportPreview(box) {
+  if (!pendingChatImport?.text) return;
+  const stripThinking = box.querySelector('input[name="chatStripThinking"]')?.checked !== false;
+  const stripOoc = box.querySelector('input[name="chatStripOoc"]')?.checked !== false;
+  const stripHtml = box.querySelector('input[name="chatStripHtml"]')?.checked !== false;
+  const meta = await api('/api/chat-import/parse', {
+    text: pendingChatImport.text,
+    filename: pendingChatImport.filename,
+    stripThinking,
+    stripOoc,
+    stripHtml,
+  });
+  pendingChatImport.meta = meta;
+  renderChatImportSummary(box, pendingChatImport.filename, meta);
+}
+
 function createPage() {
+  pendingChatImport = null;
   const preset = preselectedAuthorId ? authors.find((a) => a.id === preselectedAuthorId) : null;
   const initChat = preset?.chattiness ?? 50;
   return `<section class="editor-page">
@@ -873,6 +1015,34 @@ function createPage() {
       <p class="field-hint">보고 싶은 이야기, 세계관, 등장인물, 월드인포를 여유 있게 채워 넣으세요. 주인공은 여러 명 지정할 수 있어요.</p>
     </div>
     <form class="editor-form" data-form="create">
+      <section class="editor-section">
+        <div class="editor-section-head"><h3>0. 채팅 로그로 시작하기 (선택 · 실리태번 · 마리나라)</h3></div>
+        ${chatImportFieldsHtml({ inCreate: true })}
+      </section>
+
+      <section class="editor-section">
+        <div class="editor-section-head">
+          <div><h3>직접 1화 쓰기 (선택)</h3><p class="field-hint">켜면 작품 등록 전에 1화 본문을 바로 작성해서 함께 올릴 수 있어요.</p></div>
+          <label class="checkbox"><input type="checkbox" name="directWrite" data-toggle-direct-write>직접 1화 작성</label>
+        </div>
+        <div class="chat-options-panel" data-direct-write-panel hidden>
+          ${input('1화 제목', 'directTitle', 'maxlength="120" placeholder="1화 제목을 입력해 주세요" disabled')}
+          <label>
+            <span class="write-body-head">1화 본문 <small class="field-hint" data-write-char-count>0자 (공백 포함)</small></span>
+            <textarea name="directBody" rows="14" maxlength="100000" data-write-body placeholder="여기에 1화 본문을 직접 작성하세요. 문단 사이에 빈 줄을 두면 보기 좋게 나뉘어요." disabled></textarea>
+          </label>
+          ${textArea('1화 작가의 말 (선택)', 'directNote', 'rows="3" maxlength="3000" placeholder="독자들에게 남길 후기나 말을 적어 주세요." disabled')}
+          <div class="chat-filter-row">
+            <label class="checkbox"><input type="checkbox" name="directMature" disabled>19금 (성인 회차) 표시</label>
+            <label class="checkbox"><input type="checkbox" name="directFinale" disabled>1화로 단편 완결</label>
+          </div>
+          <div class="chat-filter-row">
+            <label class="checkbox"><input type="checkbox" name="directReaders" ${hasKey ? 'checked' : ''} disabled>등록 후 AI 독자 댓글 받기</label>
+            <label class="checkbox"><input type="checkbox" name="directSyncMeta" ${hasKey ? 'checked' : ''} disabled>AI가 요약·연재 설정 자동 정리</label>
+          </div>
+        </div>
+      </section>
+
       <section class="editor-section">
         <div class="editor-section-head"><h3>1. 기본 정보 &amp; 보고 싶은 이야기</h3></div>
         ${textArea('어떤 이야기를 보고 싶어요?', 'premise', 'required rows="6" placeholder="보고 싶은 줄거리, 분위기, 꼭 들어갔으면 하는 장면이나 클리셰를 자유롭게 적어 주세요."')}
@@ -927,7 +1097,7 @@ function createPage() {
       </section>
 
       <div class="editor-footer">
-        <label class="checkbox"><input type="checkbox" name="generate" ${hasKey ? 'checked' : 'disabled'}>등록 후 1화 작성 시작</label>
+        <label class="checkbox"><input type="checkbox" name="generate" ${hasKey ? 'checked' : 'disabled'}>등록 후 AI 1화 작성 시작</label>
         <div class="editor-footer-actions">
           <a class="outline" href="#home">취소</a>
           ${submit('작품 등록')}
@@ -939,18 +1109,74 @@ function createPage() {
   </section>`;
 }
 
+function writePage(item) {
+  const nextNum = (item.latest || 0) + 1;
+  return `<section class="editor-page">
+    <div class="editor-intro">
+      <h2>${escape(item.title)} · ${nextNum}화 직접 쓰기</h2>
+      <p class="field-hint">직접 본문을 써서 바로 연재할 수 있어요. 원하면 등록 직후 AI 독자 댓글을 받거나, 다음 AI 연재가 이어질 수 있게 요약·설정을 자동 정리할 수도 있어요.</p>
+    </div>
+    <form class="editor-form" data-form="write-episode" data-id="${item.id}">
+      <section class="editor-section">
+        ${input(`${nextNum}화 제목`, 'title', 'required maxlength="120" placeholder="회차 제목을 입력해 주세요"')}
+        <label>
+          <span class="write-body-head">본문 <small class="field-hint" data-write-char-count>0자 (공백 포함)</small></span>
+          <textarea name="body" required rows="18" maxlength="100000" data-write-body placeholder="여기에 소설 본문을 직접 작성하세요. 문단 사이에 빈 줄을 두면 보기 좋게 나뉘어요."></textarea>
+        </label>
+        ${textArea('작가의 말 (선택)', 'note', 'rows="3" maxlength="3000" placeholder="독자들에게 남길 후기나 말을 적어 주세요."')}
+        <div class="chat-filter-row">
+          <label class="checkbox"><input type="checkbox" name="mature" ${item.adult ? 'checked disabled' : ''}>19금 (성인 회차) 표시</label>
+          <label class="checkbox"><input type="checkbox" name="finale">이 회차로 완결 처리</label>
+        </div>
+        <div class="chat-filter-row">
+          <label class="checkbox"><input type="checkbox" name="triggerReaders" ${hasKey ? 'checked' : 'disabled'}>등록 후 AI 독자 댓글 받기</label>
+          <label class="checkbox"><input type="checkbox" name="syncMeta" ${hasKey ? 'checked' : 'disabled'}>AI가 요약·연재 설정 자동 정리</label>
+        </div>
+      </section>
+      <div class="editor-footer">
+        <a class="outline" href="${hrefWork(item)}">작품으로 돌아가기</a>
+        ${submit(`${nextNum}화 올리기`)}
+      </div>
+      <p class="form-error" role="alert" hidden></p>
+    </form>
+  </section>`;
+}
+
 function lorePage(item, lore) {
   const isBL = item.genre === 'BL';
   const storedChars = Array.isArray(lore?.characters) ? lore.characters : [];
   const hasLegacy = Boolean(lore?.protagonist || lore?.supportingCast);
   const chars = storedChars.length ? storedChars : legacyToCharacters(lore);
   const infos = Array.isArray(lore?.worldInfo) ? lore.worldInfo : [];
+  const presetTotals = [30, 50, 100];
+  const currentTotal = lore?.autoTotal ? 'auto' : (presetTotals.includes(lore?.total) ? String(lore.total) : (lore?.total ? 'custom' : 'auto'));
   return `<section class="editor-page">
     <div class="editor-intro">
-      <h2>${escape(item.title)} · 설정 &amp; 월드인포</h2>
-      <p class="field-hint">연재 중에도 세계관, 등장인물, 월드인포를 추가하거나 고칠 수 있어요. 저장하면 다음 회차 집필부터 바로 반영됩니다.</p>
+      <h2>${escape(item.title)} · 작품 · 설정 전체 편집</h2>
+      <p class="field-hint">제목, 작가명, 작품 소개, 장르, 태그, 결말부터 세계관·등장인물·월드인포까지 생성된 작품의 모든 정보를 자유롭게 수정할 수 있어요.</p>
     </div>
     <form class="editor-form" data-form="lore" data-id="${item.id}" data-genre="${escape(item.genre)}" data-clear-legacy="${!storedChars.length && hasLegacy ? '1' : ''}">
+      <section class="editor-section">
+        <div class="editor-section-head"><h3>작품 기본 정보</h3></div>
+        <div class="form-columns">
+          ${input('작품명', 'title', `value="${escape(item.title || '')}" maxlength="100" placeholder="작품 제목"`)}
+          ${input('작가 필명', 'author', `value="${escape(item.author || '')}" maxlength="40" placeholder="작가 필명"`)}
+        </div>
+        <div class="form-columns">
+          <label>장르<select name="genre">${session.genres.map((g) => `<option value="${escape(g)}" ${g === item.genre ? 'selected' : ''}>${escape(g)}</option>`).join('')}</select></label>
+          ${input('태그 (쉼표로 구분)', 'tags', `value="${escape((item.tags || []).join(', '))}" placeholder="예: 판타지, 구원서사, 집착공"`)}
+        </div>
+        <fieldset><legend>연재관</legend><div class="choices">
+          <label><input type="radio" name="adult" value="0" ${!item.adult ? 'checked' : ''}><span>무료연재 (전연령)</span></label>
+          <label><input type="radio" name="adult" value="1" ${item.adult ? 'checked' : ''}><span>노블레스 (19)</span></label>
+        </div></fieldset>
+        <fieldset><legend>결말</legend><div class="choices">${session.endings.map((label) => `<label><input type="radio" name="ending" value="${label}" ${(lore?.ending || 'AI가 결정') === label ? 'checked' : ''}><span>${label}</span></label>`).join('')}</div></fieldset>
+        <fieldset><legend>목표 분량 (완결 시점)</legend><div class="choices">${[['auto', 'AI가 결정'], ['30', '30화'], ['50', '50화'], ['100', '100화'], ['custom', '직접 입력']].map(([value, label]) => `<label><input type="radio" name="length" value="${value}" ${currentTotal === value ? 'checked' : ''}><span>${label}</span></label>`).join('')}</div>
+        <label class="custom-length" ${currentTotal === 'custom' ? '' : 'hidden'}>목표 회차<input type="number" name="customLength" value="${currentTotal === 'custom' ? escape(String(lore?.total || '')) : ''}" placeholder="예: 12" min="1" max="1000" step="1" inputmode="numeric" ${currentTotal === 'custom' ? '' : 'disabled'}></label></fieldset>
+        ${textArea('작품 소개 (blurb)', 'blurb', 'rows="3" maxlength="2000" placeholder="독자에게 보이는 스포일러 없는 작품 소개"')}
+        ${textArea('보고 싶은 이야기 · 기본 줄거리 (premise)', 'premise', 'rows="4" placeholder="AI가 다음 회차를 쓸 때 참고하는 기본 이야기 방향"')}
+      </section>
+
       <section class="editor-section">
         <div class="editor-section-head"><h3>작가 성격 · 문체 · 연재 주기</h3></div>
         <div class="form-columns">
@@ -1075,7 +1301,7 @@ function settingsPage(settings) {
           </fieldset>`;
           }).join('')}
         </div>
-        <p class="field-hint" data-advanced-field ${settings.advancedMode ? '' : 'hidden'}>※ 고급 모드에서 기본 시스템 프롬프트를 자유롭게 수정해도 JSON 출력 형식 규칙은 자동으로 유지됩니다.</p>
+        <p class="field-hint" data-advanced-field ${settings.advancedMode ? '' : 'hidden'}>※ 고급 모드에서 기본 시스템 프롬프트를 자유롭게 수정해도 출력 형식 규칙은 자동으로 유지됩니다.</p>
       </section>
 
       <div class="editor-footer">
@@ -1165,14 +1391,19 @@ function render() {
     app.innerHTML = shell('설정·월드인포', lorePage(work, workLore));
     const loreForm = app.querySelector('form[data-form="lore"]');
     if (loreForm) {
+      const blurbField = loreForm.querySelector('textarea[name="blurb"]');
+      const premiseField = loreForm.querySelector('textarea[name="premise"]');
       const viewField = loreForm.querySelector('textarea[name="worldview"]');
       const personaField = loreForm.querySelector('textarea[name="authorPersona"]');
       const styleField = loreForm.querySelector('textarea[name="writingStyle"]');
+      if (blurbField) blurbField.value = work.blurb || workLore.plan?.story?.blurb || '';
+      if (premiseField) premiseField.value = workLore.premise || '';
       if (viewField) viewField.value = workLore.worldview || '';
       if (personaField) personaField.value = workLore.authorPersona || '';
       if (styleField) styleField.value = workLore.writingStyle || '';
     }
-  } else if (route === 'work' && work) app.innerHTML = shell(work.title, detail(work));
+  } else if (route === 'write' && work) app.innerHTML = shell(`${work.title} · 직접 쓰기`, writePage(work));
+  else if (route === 'work' && work) app.innerHTML = shell(work.title, detail(work));
   else if (route === 'home') app.innerHTML = shell('소설', home());
   else if (route === 'events') app.innerHTML = shell('이벤트', eventsPage());
   else if (route === 'library') app.innerHTML = shell('보관함', libraryPage());
@@ -1183,7 +1414,7 @@ function render() {
 
 function getRoute() {
   const parts = (location.hash.slice(1) || 'home').split('/');
-  if ((parts[0] === 'work' || parts[0] === 'read' || parts[0] === 'comments' || parts[0] === 'lore') && !/^[\da-f-]{36}$/i.test(parts[1] || '')) return ['home'];
+  if ((parts[0] === 'work' || parts[0] === 'read' || parts[0] === 'comments' || parts[0] === 'lore' || parts[0] === 'write') && !/^[\da-f-]{36}$/i.test(parts[1] || '')) return ['home'];
   if ((parts[0] === 'read' || parts[0] === 'comments') && !/^\d{1,4}$/.test(parts[2] || '')) return ['work', parts[1]];
   return parts;
 }
@@ -1193,7 +1424,7 @@ async function load({ navigation = false, draw = true, restoreScrollY } = {}) {
   const [route, id, number] = page;
   const requests = [api('/api/works'), api('/api/authors')];
   if (route === 'settings') requests.push(api('/api/settings'));
-  if (route === 'work' || route === 'read' || route === 'comments' || route === 'lore') requests.push(api(root(id)));
+  if (route === 'work' || route === 'read' || route === 'comments' || route === 'lore' || route === 'write') requests.push(api(root(id)));
   if (route === 'lore') requests.push(api(`${root(id)}/plan`));
   if (route === 'read' || route === 'comments') requests.push(api(`${root(id)}/episodes/${number}`), api(`${root(id)}/episodes/${number}/comments`));
   try {
@@ -1204,7 +1435,7 @@ async function load({ navigation = false, draw = true, restoreScrollY } = {}) {
     hasKey = library.hasKey;
     authors = results[1]?.authors || [];
     settingsData = route === 'settings' ? results[2] : undefined;
-    work = (route === 'work' || route === 'read' || route === 'comments' || route === 'lore') ? results[2] : undefined;
+    work = (route === 'work' || route === 'read' || route === 'comments' || route === 'lore' || route === 'write') ? results[2] : undefined;
     workLore = route === 'lore' ? results[3] : undefined;
     episode = (route === 'read' || route === 'comments') ? results[3] : undefined;
     const discussion = (route === 'read' || route === 'comments') ? results[4] : undefined;
@@ -1216,7 +1447,7 @@ async function load({ navigation = false, draw = true, restoreScrollY } = {}) {
       if (version !== revision) return;
       Object.assign(work, prefs);
     }
-    const editingPage = (route === 'create' || route === 'lore' || route === 'settings' || (route === 'read' && readerEditMode)) && !navigation;
+    const editingPage = (route === 'create' || route === 'lore' || route === 'write' || route === 'settings' || (route === 'read' && readerEditMode)) && !navigation;
     if (draw && !editingPage && !(modal.open && !navigation)) render();
     if (navigation) window.scrollTo(0, Number.isFinite(restoreScrollY) ? restoreScrollY : 0);
   } catch (error) {
@@ -1581,6 +1812,25 @@ function readerDialog() {
 }
 
 document.addEventListener('input', (event) => {
+  if (event.target.matches?.('[data-write-body]')) {
+    const counter = event.target.closest('label')?.querySelector('[data-write-char-count]');
+    if (counter) {
+      const len = event.target.value.length;
+      const noSpace = event.target.value.replace(/\s/g, '').length;
+      counter.textContent = `${len.toLocaleString()}자 (공백 제외 ${noSpace.toLocaleString()}자)`;
+    }
+    return;
+  }
+  if (event.target.matches?.('[data-chat-queue-global]')) {
+    const wid = event.target.dataset.workId;
+    if (wid) savedChatQueueGlobalInstructions.set(wid, event.target.value);
+    return;
+  }
+  if (event.target.matches?.('[data-chat-queue-episode]')) {
+    const wid = event.target.dataset.workId;
+    if (wid) savedChatQueueEpisodeInstructions.set(wid, event.target.value);
+    return;
+  }
   if (event.target.matches?.('[data-selection-instruction]')) {
     savedSelectionInstruction = event.target.value;
     return;
@@ -1607,6 +1857,66 @@ document.addEventListener('input', (event) => {
 document.addEventListener('change', async (event) => {
   if (event.target.name === 'libraryGenre') { listingGenre = event.target.value; render(); return; }
   if (event.target.name === 'librarySort') { librarySort = event.target.value; render(); return; }
+  if (event.target.matches('[data-chat-file]')) {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file) return;
+    const box = event.target.closest('[data-chat-import-box]');
+    if (!box) return;
+    try {
+      const text = await file.text();
+      pendingChatImport = { text, filename: file.name, meta: null };
+      await refreshChatImportPreview(box);
+      show(`채팅 로그(${pendingChatImport.meta.count}턴)를 불러왔어요.`);
+    } catch (error) {
+      pendingChatImport = null;
+      renderChatImportSummary(box, '', null);
+      show(error.message || '채팅 파일을 읽지 못했어요.');
+    }
+    return;
+  }
+  if (event.target.matches('[data-toggle-direct-write]')) {
+    const form = event.target.closest('form');
+    const panel = form?.querySelector('[data-direct-write-panel]');
+    const on = event.target.checked;
+    if (panel) {
+      panel.hidden = !on;
+      for (const el of panel.querySelectorAll('input, textarea')) {
+        if ((el.name === 'directReaders' || el.name === 'directSyncMeta') && !hasKey) {
+          el.disabled = true;
+        } else {
+          el.disabled = !on;
+        }
+      }
+      const titleEl = panel.querySelector('input[name="directTitle"]');
+      const bodyEl = panel.querySelector('textarea[name="directBody"]');
+      if (titleEl) titleEl.required = on;
+      if (bodyEl) bodyEl.required = on;
+      if (on && titleEl) titleEl.focus();
+    }
+    const premiseEl = form?.querySelector('textarea[name="premise"]');
+    if (premiseEl && !pendingChatImport?.text) premiseEl.required = !on;
+    const genEl = form?.querySelector('input[name="generate"]');
+    if (genEl && hasKey) {
+      if (on) genEl.checked = false;
+      genEl.disabled = on;
+    }
+    return;
+  }
+  if (event.target.matches('[data-chat-split-radio]')) {
+    const box = event.target.closest('[data-chat-import-box]');
+    const fixedEl = box?.querySelector('[data-chat-fixed-count]');
+    if (fixedEl) fixedEl.hidden = event.target.value !== 'fixed';
+    return;
+  }
+  if (event.target.matches('[data-chat-filter]')) {
+    const box = event.target.closest('[data-chat-import-box]');
+    if (box && pendingChatImport?.text) {
+      try { await refreshChatImportPreview(box); }
+      catch (error) { show(error.message || '필터 적용에 실패했어요.'); }
+    }
+    return;
+  }
   if (event.target.matches('[data-worldinfo-file]')) {
     const file = event.target.files?.[0];
     event.target.value = '';
@@ -1668,13 +1978,14 @@ document.addEventListener('change', async (event) => {
     }
     return;
   }
-  if (event.target.name === 'genre' && event.target.form?.dataset.form === 'create') {
+  if (event.target.name === 'genre' && ['create', 'lore'].includes(event.target.form?.dataset.form)) {
     const isBL = event.target.value === 'BL';
+    event.target.form.dataset.genre = event.target.value;
     for (const field of event.target.form.querySelectorAll('[data-bl-field]')) field.hidden = !isBL;
     for (const row of event.target.form.querySelectorAll('.editor-card-row')) row.classList.toggle('has-bl', isBL);
     return;
   }
-  if (event.target.name !== 'length' || event.target.form?.dataset.form !== 'create') return;
+  if (event.target.name !== 'length' || !['create', 'lore'].includes(event.target.form?.dataset.form)) return;
   const custom = event.target.form.elements.customLength;
   const selected = event.target.value === 'custom';
   custom.disabled = !selected;
@@ -1898,6 +2209,53 @@ document.addEventListener('click', async (event) => {
         const area = element.closest('.advanced-prompt-box')?.querySelector(`textarea[name="${key}-systemPrompt"]`);
         if (area) area.value = defaultText;
         show('기본 시스템 프롬프트로 복원했어요. 저장을 눌러 적용하세요.');
+        break;
+      }
+      case 'toggle-manual-mode': {
+        if (!work) break;
+        const nextMode = !work.manualMode;
+        await api(`${root(work.id)}/manual-mode`, { manualMode: nextMode });
+        work.manualMode = nextMode;
+        render();
+        show(nextMode ? '직접 쓰기 모드로 전환했어요.' : 'AI 연재 모드로 전환했어요.');
+        break;
+      }
+      case 'import-chat-dialog': if (work) chatImportDialog(work); break;
+      case 'chat-queue-next': {
+        if (!work) break;
+        const bar = element.closest('.chat-queue-bar');
+        const globalEl = bar?.querySelector('[data-chat-queue-global]');
+        const epEl = bar?.querySelector('[data-chat-queue-episode]');
+        const modeEl = bar?.querySelector('[data-chat-queue-mode]');
+        const payload = {
+          ...(globalEl ? { globalInstruction: globalEl.value } : {}),
+          ...(epEl ? { episodeInstruction: epEl.value } : {}),
+          ...(modeEl ? { mode: modeEl.value } : {}),
+        };
+        const res = await api(`${root(work.id)}/chat-queue/next`, payload);
+        if (res.started) savedChatQueueEpisodeInstructions.delete(work.id);
+        await load();
+        show(res.started ? '다음 채팅 회차(1화)를 변환하기 시작했어요.' : '이미 다른 작업이 진행 중이에요.');
+        break;
+      }
+      case 'chat-queue-range': if (work) chatQueueRangeDialog(work); break;
+      case 'chat-queue-clear': {
+        if (!work) break;
+        await api(`${root(work.id)}/chat-queue/clear`, {});
+        savedChatQueueGlobalInstructions.delete(work.id);
+        savedChatQueueEpisodeInstructions.delete(work.id);
+        await load();
+        show('채팅 대기열을 비웠어요.');
+        break;
+      }
+      case 'pick-chat-file': {
+        element.closest('[data-chat-import-box]')?.querySelector('[data-chat-file]')?.click();
+        break;
+      }
+      case 'clear-chat-file': {
+        const box = element.closest('[data-chat-import-box]');
+        pendingChatImport = null;
+        if (box) renderChatImportSummary(box, '', null);
         break;
       }
       case 'import-worldinfo': {
@@ -2163,8 +2521,12 @@ document.addEventListener('submit', async (event) => {
           ? null
           : Number(fields.length === 'custom' ? fields.customLength : fields.length);
         const selectedPreset = fields.authorPreset ? authors.find((a) => a.id === fields.authorPreset) : null;
+        const hasChat = Boolean(pendingChatImport?.text);
+        const hasDirect = Boolean(fields.directWrite);
         const { id } = await api('/api/works', {
           ...fields,
+          fromChat: hasChat,
+          fromManual: hasDirect,
           ...(selectedPreset?.chapterTitleStyle ? { chapterTitleStyle: selectedPreset.chapterTitleStyle } : {}),
           adult: fields.adult === '1',
           authorChattiness: Number(fields.authorChattiness ?? 50),
@@ -2178,10 +2540,105 @@ document.addEventListener('submit', async (event) => {
           },
           total,
         });
-        if (fields.generate) await api(`${root(id)}/generate`, {});
-        if (modal.open) modal.close();
-        location.hash = `work/${id}`;
-        show('작품을 등록했어요.');
+        if (hasDirect) {
+          const created = await api(`${root(id)}/episodes`, {
+            title: fields.directTitle,
+            body: fields.directBody,
+            note: fields.directNote || '',
+            mature: Boolean(fields.directMature),
+            finale: Boolean(fields.directFinale),
+            triggerReaders: Boolean(fields.directReaders),
+            syncMeta: Boolean(fields.directSyncMeta),
+          });
+          if (modal.open) modal.close();
+          location.hash = `read/${id}/${created.number}`;
+          show('작품과 직접 쓴 1화를 등록했어요!');
+        } else if (hasChat) {
+          const chatPayload = {
+            text: pendingChatImport.text,
+            filename: pendingChatImport.filename,
+            mode: fields.chatMode === 'stitch' ? 'stitch' : 'rewrite',
+            splitMode: fields.chatSplitMode === 'fixed' ? 'fixed' : 'auto',
+            startTurn: Number(fields.chatStartTurn || 1),
+            endTurn: Number(fields.chatEndTurn || pendingChatImport.meta?.count || 1),
+            episodeCount: Number(fields.chatEpisodeCount || 1),
+            stripThinking: Boolean(fields.chatStripThinking),
+            stripOoc: Boolean(fields.chatStripOoc),
+            stripHtml: Boolean(fields.chatStripHtml),
+            instruction: fields.chatInstruction || '',
+          };
+          pendingChatImport = null;
+          await api(`${root(id)}/import-chat`, chatPayload);
+          if (modal.open) modal.close();
+          location.hash = `work/${id}`;
+          show('작품을 등록하고 첫 1화 변환을 시작했어요.');
+        } else {
+          if (fields.generate) await api(`${root(id)}/generate`, {});
+          if (modal.open) modal.close();
+          location.hash = `work/${id}`;
+          show('작품을 등록했어요.');
+        }
+        break;
+      }
+      case 'write-episode': {
+        const targetId = form.dataset.id;
+        const created = await api(`${root(targetId)}/episodes`, {
+          title: fields.title,
+          body: fields.body,
+          note: fields.note || '',
+          mature: Boolean(fields.mature),
+          finale: Boolean(fields.finale),
+          triggerReaders: Boolean(fields.triggerReaders),
+          syncMeta: Boolean(fields.syncMeta),
+        });
+        location.hash = `read/${targetId}/${created.number}`;
+        show(`${created.number}화를 등록했어요!`);
+        break;
+      }
+      case 'import-chat': {
+        if (!pendingChatImport?.text) throw new Error('먼저 채팅 로그 파일(.jsonl, .json, .txt)을 불러와 주세요.');
+        const targetId = form.dataset.id;
+        const chatPayload = {
+          text: pendingChatImport.text,
+          filename: pendingChatImport.filename,
+          mode: fields.chatMode === 'stitch' ? 'stitch' : 'rewrite',
+          splitMode: fields.chatSplitMode === 'fixed' ? 'fixed' : 'auto',
+          startTurn: Number(fields.chatStartTurn || 1),
+          endTurn: Number(fields.chatEndTurn || pendingChatImport.meta?.count || 1),
+          episodeCount: Number(fields.chatEpisodeCount || 1),
+          stripThinking: Boolean(fields.chatStripThinking),
+          stripOoc: Boolean(fields.chatStripOoc),
+          stripHtml: Boolean(fields.chatStripHtml),
+          instruction: fields.chatInstruction || '',
+        };
+        pendingChatImport = null;
+        const res = await api(`${root(targetId)}/import-chat`, chatPayload);
+        modal.close();
+        await load();
+        show(res.started ? '채팅 대기열을 등록하고 첫 1화 변환을 시작했어요.' : '이미 다른 작업이 진행 중이에요.');
+        break;
+      }
+      case 'chat-queue-range': {
+        const targetId = form.dataset.id;
+        const startTurn = Number(fields.startTurn);
+        const endTurn = Number(fields.endTurn);
+        if (!Number.isInteger(startTurn) || !Number.isInteger(endTurn) || startTurn < 1 || endTurn < startTurn) {
+          throw new Error('시작 턴과 끝 턴을 올바르게 입력해 주세요.');
+        }
+        const globalInstruction = fields.globalInstruction ?? '';
+        const episodeInstruction = fields.episodeInstruction ?? '';
+        savedChatQueueGlobalInstructions.set(targetId, globalInstruction);
+        const res = await api(`${root(targetId)}/chat-queue/next`, {
+          startTurn,
+          endTurn,
+          mode: fields.mode === 'stitch' ? 'stitch' : 'rewrite',
+          globalInstruction,
+          episodeInstruction,
+        });
+        if (res.started) savedChatQueueEpisodeInstructions.delete(targetId);
+        modal.close();
+        await load();
+        show(res.started ? `${startTurn}~${endTurn}턴을 1화로 변환하기 시작했어요.` : '이미 다른 작업이 진행 중이에요.');
         break;
       }
       case 'author': {
@@ -2199,7 +2656,19 @@ document.addEventListener('submit', async (event) => {
         break;
       }
       case 'lore': {
+        const total = fields.length === 'auto'
+          ? null
+          : Number(fields.length === 'custom' ? fields.customLength : fields.length);
         await api(`${root(form.dataset.id)}/lore`, {
+          title: fields.title ?? '',
+          author: fields.author ?? '',
+          genre: fields.genre,
+          tags: fields.tags ?? '',
+          adult: fields.adult === '1',
+          ending: fields.ending,
+          total,
+          blurb: fields.blurb ?? '',
+          premise: fields.premise ?? '',
           authorPersona: fields.authorPersona || '',
           authorChattiness: Number(fields.authorChattiness ?? 50),
           writingStyle: fields.writingStyle || '',
@@ -2215,7 +2684,7 @@ document.addEventListener('submit', async (event) => {
           clearLegacyCast: form.dataset.clearLegacy === '1',
         });
         location.hash = `work/${form.dataset.id}`;
-        show('작가 설정·세계관·등장인물·월드인포를 저장했어요.');
+        show('작품 정보와 설정을 모두 저장했어요.');
         break;
       }
       case 'settings': {
